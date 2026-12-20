@@ -1,0 +1,201 @@
+name: Build & Release AURA GApps (Triple-Delivery)
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      api_levels:
+        description: 'JSON array of Android API levels to build (e.g. [35] or [35,36])'
+        required: false
+        default: '[35]'
+      dry_run:
+        description: 'Build & validate without publishing a GitHub Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: API ${{ matrix.api_level }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        api_level: ${{ fromJSON(github.event.inputs.api_levels || '[35]') }}
+    env:
+      AURA_REPO: DEV-ICE-SOFTWARE-TECHNOLOGIES/AURA
+      MAX_PEAK_MB: 2500
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install extraction & validation tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            zstd erofs-utils e2fsprogs binutils aapt apksigner curl jq
+          python3 -m pip install --upgrade pip cryptography zstandard
+
+      - name: Fetch latest AURA CLI & installer-lite runtime
+        id: aura
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/bin
+          REL_JSON=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${AURA_REPO}/releases/latest")
+          AURA_TAG=$(echo "$REL_JSON" | jq -r '.tag_name')
+          echo "aura_tag=${AURA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Using AURA release: ${AURA_TAG}"
+
+          HOST_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | test("aura-.*x86_64.*linux"; "i")) | .browser_download_url' | head -n1 || true)
+          LITE_URL=$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | test("aura-installer-lite.*aarch64"; "i")) | .browser_download_url' | head -n1 || true)
+          if [ -n "$HOST_URL" ]; then
+            curl -fsSL "$HOST_URL" -o work/bin/aura
+            chmod +x work/bin/aura
+            echo "aura_bin=work/bin/aura" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$LITE_URL" ]; then
+            curl -fsSL "$LITE_URL" -o work/bin/aura-installer-lite
+            chmod +x work/bin/aura-installer-lite
+            echo "lite_bin=work/bin/aura-installer-lite" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check target API device status
+        id: dev
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, tomllib
+          api = int("${{ matrix.api_level }}")
+          data = tomllib.loads(open("sources/pixel-devices.toml", "rb").read().decode("utf-8"))
+          match = next((d for d in data["devices"] if int(d["api_level"]) == api), None)
+          if not match:
+              raise SystemExit(f"API {api} not defined in sources/pixel-devices.toml")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"status={match.get('status', 'upcoming')}\n")
+              out.write(f"codename={match['codename']}\n")
+          PY
+
+      - name: Stream Pixel Full-OTA partitions (extract-and-burn < 2.5 GB)
+        if: steps.dev.outputs.status == 'active'
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_pixel_range.py \
+            --api-level "${{ matrix.api_level }}" \
+            --devices-toml sources/pixel-devices.toml \
+            --out-dir work/extracted \
+            --work-dir work/images \
+            --max-peak-mb "${MAX_PEAK_MB}" \
+            --report-json work/fetch-report.json
+          jq -r '"Peak disk usage: \(.peak_disk_mb) MB (limit: 2500 MB)"' work/fetch-report.json
+
+      - name: Extract & slice Google/Pixel modules
+        if: steps.dev.outputs.status == 'active'
+        run: |
+          set -euo pipefail
+          python3 scripts/extract_modules.py \
+            --extracted-root work/extracted \
+            --recipes-dir recipes \
+            --staging-dir work/staging \
+            --report-json work/extract-report.json
+          rm -rf work/extracted work/images
+
+      - name: Fetch & certificate-pin MicroG FOSS Core
+        if: steps.dev.outputs.status == 'active'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_microg.py \
+            --config sources/microg.toml \
+            --staging-dir work/staging
+
+      - name: Run Anti-Bootloop CI Gates
+        if: steps.dev.outputs.status == 'active'
+        run: |
+          set -euo pipefail
+          python3 scripts/validate_payload.py \
+            --staging-dir work/staging \
+            --recipes-dir recipes \
+            --microg-config sources/microg.toml \
+            --report-json work/validate-report.json
+
+      - name: Build .tar.zst chunks & sign catalog.toml (Ed25519)
+        if: steps.dev.outputs.status == 'active'
+        id: chunks
+        env:
+          AURA_GAPPS_SIGNING_KEY: ${{ secrets.AURA_GAPPS_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          DATE_TAG=$(date -u +%Y%m%d)
+          REL_TAG="api${{ matrix.api_level }}-${DATE_TAG}"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${REL_TAG}"
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
+          python3 scripts/build_chunks.py \
+            --staging-dir work/staging \
+            --out-dir dist \
+            --api-level "${{ matrix.api_level }}" \
+            --release-tag "${REL_TAG}" \
+            --base-url "${BASE_URL}" \
+            --zstd-level 16 \
+            --report-json work/chunks-report.json
+          PK=$(jq -r '.ed25519_pubkey // ""' work/chunks-report.json)
+          echo "ed25519_pubkey=${PK}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble Triple-Delivery ZIPs (Offline-AIO & Online Net-Installer)
+        if: steps.dev.outputs.status == 'active'
+        run: |
+          set -euo pipefail
+          PROFILE="thin"
+          EXTRA_ARGS=()
+          if [ -n "${{ steps.aura.outputs.aura_bin }}" ]; then
+            EXTRA_ARGS+=(--aura-bin "${{ steps.aura.outputs.aura_bin }}" --verify-with-aura)
+          fi
+          if [ -n "${{ steps.aura.outputs.lite_bin }}" ]; then
+            PROFILE="standalone-lite"
+            EXTRA_ARGS+=(--lite-bin "${{ steps.aura.outputs.lite_bin }}")
+          fi
+          python3 scripts/assemble_packages.py \
+            --recipes-dir recipes \
+            --chunks-root dist \
+            --out-dir dist \
+            --api-level "${{ matrix.api_level }}" \
+            --date-tag "${{ steps.chunks.outputs.date_tag }}" \
+            --ed25519-pubkey "${{ steps.chunks.outputs.ed25519_pubkey }}" \
+            --profile "${PROFILE}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Publish GitHub Release & notify AURA Online Hub
+        if: steps.dev.outputs.status == 'active' && github.event.inputs.dry_run != 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AURA_REGISTRY_TOKEN: ${{ secrets.AURA_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.chunks.outputs.release_tag }}"
+          gh release create "$TAG" \
+            dist/*.zip \
+            dist/catalog-api*.toml \
+            dist/catalog-api*.toml.sig \
+            dist/SHA256SUMS.txt \
+            dist/chunks/api${{ matrix.api_level }}/*.tar.zst \
+            --title "AURA GApps API ${{ matrix.api_level }} (${{ steps.chunks.outputs.date_tag }})" \
+            --notes "Automated Zero-Blob AURA GApps build for Android API ${{ matrix.api_level }} (arm64-v8a). Signed with Ed25519 + SHA-256."
+          if [ -n "${AURA_REGISTRY_TOKEN:-}" ]; then
+            curl -fsSL -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${AURA_REGISTRY_TOKEN}" \
+              -d "{\"event_type\":\"aura-register\",\"client_payload\":{\"repo\":\"${{ github.repository }}\"}}" \
+              "https://api.github.com/repos/${AURA_REPO}/dispatches" || true
+          fi

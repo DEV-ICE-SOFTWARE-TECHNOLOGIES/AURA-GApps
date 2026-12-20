@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Synthetic fixture test suite for AURA-GApps (Zero-Blob, runs completely offline)."""
+
+from __future__ import annotations
+
+import bz2
+import hashlib
+import json
+import lzma
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import assemble_packages  # noqa: E402
+import build_chunks  # noqa: E402
+import extract_modules  # noqa: E402
+import fetch_microg  # noqa: E402
+import fetch_pixel_range  # noqa: E402
+import validate_payload  # noqa: E402
+
+# RFC 8032 §7.1 TEST 1 keypair (matches AURA crates/aura-pkg/src/verify.rs)
+TEST_SEED_HEX = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+TEST_PUBKEY_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+AURA_EXE = REPO_ROOT.parent / "AURA" / "target" / "debug" / "aura.exe"
+
+FORBIDDEN_EXTS = {
+    ".apk", ".jar", ".so", ".ko", ".odex", ".vdex", ".art",
+    ".img", ".zip", ".jks", ".keystore", ".p12", ".pk8",
+}
+
+
+# ── Helpers for synthetic fixtures ───────────────────────────────────────────
+
+def _pb_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _pb_field_varint(field_no: int, val: int) -> bytes:
+    return _pb_varint((field_no << 3) | 0) + _pb_varint(val)
+
+
+def _pb_field_bytes(field_no: int, payload: bytes) -> bytes:
+    return _pb_varint((field_no << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def _build_synthetic_crau_ota(out_zip: Path) -> dict[str, bytes]:
+    """Build a STORE-compressed OTA ZIP containing a valid CrAU v2 payload.bin."""
+    block_size = 4096
+    product_data = b"PRODUCT_BLOCK_0".ljust(block_size, b"\x11") + (b"\x00" * block_size)
+    system_ext_data = b"SYSEXT_BLOCK_0".ljust(block_size, b"\x22")
+    system_data = b"SYSTEM_BLOCK_0".ljust(block_size, b"\x33")
+    vendor_data = b"VENDOR_MUST_NOT_BE_READ".ljust(block_size, b"\x99")
+
+    blob = bytearray()
+    parts_pb = b""
+
+    def add_partition(name: str, full_bytes: bytes, ops: list[tuple[int, int, int, bytes]]) -> None:
+        nonlocal parts_pb
+        info_pb = _pb_field_varint(1, len(full_bytes)) + _pb_field_bytes(2, hashlib.sha256(full_bytes).digest())
+        part_pb = _pb_field_bytes(1, name.encode("utf-8")) + _pb_field_bytes(7, info_pb)
+        for op_type, start_blk, num_blk, payload in ops:
+            offset = len(blob)
+            blob.extend(payload)
+            ext_pb = _pb_field_varint(1, start_blk) + _pb_field_varint(2, num_blk)
+            op_pb = (
+                _pb_field_varint(1, op_type)
+                + _pb_field_varint(2, offset)
+                + _pb_field_varint(3, len(payload))
+                + _pb_field_bytes(6, ext_pb)
+            )
+            part_pb += _pb_field_bytes(8, op_pb)
+        parts_pb += _pb_field_bytes(13, part_pb)
+
+    add_partition(
+        "product",
+        product_data,
+        [
+            (fetch_pixel_range.OP_REPLACE, 0, 1, product_data[:block_size]),
+            (fetch_pixel_range.OP_ZERO, 1, 1, b""),
+        ],
+    )
+    add_partition(
+        "system_ext",
+        system_ext_data,
+        [(fetch_pixel_range.OP_REPLACE_BZ, 0, 1, bz2.compress(system_ext_data))],
+    )
+    add_partition(
+        "system",
+        system_data,
+        [(fetch_pixel_range.OP_REPLACE_XZ, 0, 1, lzma.compress(system_data))],
+    )
+    add_partition(
+        "vendor",
+        vendor_data,
+        [(fetch_pixel_range.OP_REPLACE, 0, 1, vendor_data)],
+    )
+
+    manifest = _pb_field_varint(3, block_size) + parts_pb
+    header = b"CrAU" + struct.pack(">QQI", 2, len(manifest), 0)
+    payload_bin = header + manifest + bytes(blob)
+
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("META-INF/com/android/metadata", "ota-type=AB\n")
+        zf.writestr("payload.bin", payload_bin)
+
+    return {
+        "product": product_data,
+        "system_ext": system_ext_data,
+        "system": system_data,
+        "vendor": vendor_data,
+    }
+
+
+def _make_mock_apk(
+    apk_path: Path,
+    package_id: str,
+    *,
+    include_dex: bool = True,
+    uses_libraries: list[str] | None = None,
+    is_rro: bool = False,
+    cert_sha256: str | None = None,
+) -> None:
+    apk_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "package_id": package_id,
+        "version_code": 100,
+        "uses_libraries": uses_libraries or [],
+        "is_rro": is_rro,
+    }
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", b"MANIFEST")
+        zf.writestr("aura-apk-meta.json", json.dumps(meta))
+        if include_dex:
+            zf.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 16)
+        if cert_sha256 is not None:
+            zf.writestr("aura-apk-cert.sha256", cert_sha256)
+
+
+def _make_minimal_elf64_with_dt_needed(out_so: Path, needed_lib: str) -> None:
+    """Create a tiny valid ELF64 file with a single DT_NEEDED entry."""
+    out_so.parent.mkdir(parents=True, exist_ok=True)
+    strtab = b"\x00" + needed_lib.encode("utf-8") + b"\x00"
+    strtab_off = 0x100
+    dyn_off = 0x80
+    # 3 dynamic entries: DT_STRTAB, DT_NEEDED, DT_NULL (16 bytes each = 48 bytes)
+    dynamic = (
+        struct.pack("<qQ", 5, strtab_off)
+        + struct.pack("<qQ", 1, 1)
+        + struct.pack("<qQ", 0, 0)
+    )
+    # Two program headers: PT_LOAD (maps whole file at vaddr 0), PT_DYNAMIC
+    ph_load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, 0x200, 0x200, 0x1000)
+    ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dynamic), len(dynamic), 8)
+    ehdr = bytearray(64)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 2  # ELFCLASS64
+    ehdr[5] = 1  # ELFDATA2LSB
+    ehdr[6] = 1  # EV_CURRENT
+    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 3, 183, 1, 0, 64, 0, 0, 64, 56, 2, 64, 0, 0)
+    # Actually place phdrs immediately after 64-byte ehdr: 64 + 2*56 = 176 (0xB0)
+    # Move dyn_off & strtab_off past 0xB0
+    dyn_off = 0xC0
+    strtab_off = 0x100
+    # 4 dynamic entries: DT_STRTAB (5), DT_STRSZ (10), DT_NEEDED (1), DT_NULL (0)
+    dynamic = (
+        struct.pack("<qQ", 5, strtab_off)
+        + struct.pack("<qQ", 10, len(strtab))
+        + struct.pack("<qQ", 1, 1)
+        + struct.pack("<qQ", 0, 0)
+    )
+    ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dynamic), len(dynamic), 8)
+    buf = bytearray(0x200)
+    buf[0:64] = ehdr
+    buf[64:120] = ph_load
+    buf[120:176] = ph_dyn
+    buf[dyn_off : dyn_off + len(dynamic)] = dynamic
+    buf[strtab_off : strtab_off + len(strtab)] = strtab
+    out_so.write_bytes(bytes(buf))
+
+
+class TestAuraGAppsPipeline(unittest.TestCase):
+    def test_zero_blob_repo_hygiene(self) -> None:
+        for p in REPO_ROOT.rglob("*"):
+            if ".git" in p.parts or "__pycache__" in p.parts:
+                continue
+            if p.is_file():
+                name_l = p.name.lower()
+                self.assertFalse(
+                    p.suffix.lower() in FORBIDDEN_EXTS or name_l.endswith((".tar.zst", ".tar.lz4")),
+                    f"Forbidden binary file found in repo: {p}",
+                )
+
+    def test_recipes_and_sources_schema(self) -> None:
+        sources = sorted((REPO_ROOT / "sources").glob("*.toml"))
+        self.assertGreaterEqual(len(sources), 2)
+        for sp in sources:
+            data = tomllib.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(data.get("schema_version"), 1)
+
+        blocklist = extract_modules.load_blocklist(REPO_ROOT / "recipes" / "blocklist.toml")
+        self.assertIn("oat/*", blocklist["path_patterns"])
+        self.assertIn("*SystemUIGoogle*", blocklist["path_patterns"])
+
+        modules = extract_modules.load_recipes(REPO_ROOT / "recipes")
+        ids = [m["id"] for m in modules]
+        item_ids = [m["item_id"] for m in modules]
+        self.assertEqual(len(ids), len(set(ids)), "Duplicate module IDs")
+        self.assertEqual(len(item_ids), len(set(item_ids)), "Duplicate item IDs")
+
+        item_set = set(item_ids)
+        dep_graph: dict[str, list[str]] = {}
+        for m in modules:
+            for dep in m.get("depends", []):
+                self.assertIn(dep, item_set, f"Unknown depends '{dep}' in {m['id']}")
+            for conf in m.get("conflicts", []):
+                self.assertIn(conf, item_set, f"Unknown conflict '{conf}' in {m['id']}")
+            dep_graph[m["item_id"]] = list(m.get("depends", []))
+
+        # Cycle detection
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def dfs(node: str) -> None:
+            self.assertNotIn(node, visiting, f"Cycle detected at {node}")
+            if node in visited:
+                return
+            visiting.add(node)
+            for nxt in dep_graph.get(node, []):
+                dfs(nxt)
+            visiting.remove(node)
+            visited.add(node)
+
+        for n in dep_graph:
+            dfs(n)
+
+    def test_fetch_pixel_range_crau_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ota_zip = root / "pixel-ota.zip"
+            expected = _build_synthetic_crau_ota(ota_zip)
+            seen_parts: list[str] = []
+
+            def fake_extractor(part: str, img_path: Path, dst: Path) -> None:
+                seen_parts.append(part)
+                self.assertTrue(img_path.exists())
+                raw = img_path.read_bytes()
+                self.assertEqual(raw, expected[part])
+                dst.mkdir(parents=True, exist_ok=True)
+                (dst / "extracted.bin").write_bytes(b"ok")
+                if part == "system":
+                    (dst / "etc" / "permissions").mkdir(parents=True, exist_ok=True)
+                    (dst / "etc" / "permissions" / "keep.xml").write_text("<permissions/>", encoding="utf-8")
+                    (dst / "app").mkdir(parents=True, exist_ok=True)
+                    (dst / "app" / "drop.txt").write_text("drop", encoding="utf-8")
+
+            out_dir = root / "extracted"
+            work_dir = root / "work"
+            report = fetch_pixel_range.fetch_and_extract_partitions(
+                source=str(ota_zip),
+                out_dir=out_dir,
+                work_dir=work_dir,
+                extractor=fake_extractor,
+            )
+            self.assertEqual(seen_parts, ["product", "system_ext", "system"])
+            self.assertNotIn("vendor", report["partitions"])
+            # Extract-and-burn: no lingering .img files
+            self.assertEqual(list(work_dir.glob("*.img")), [])
+            # System pruning kept etc/permissions and dropped app/drop.txt
+            self.assertTrue((out_dir / "system" / "etc" / "permissions" / "keep.xml").exists())
+            self.assertFalse((out_dir / "system" / "app" / "drop.txt").exists())
+            # Explicitly forbid vendor requests
+            with self.assertRaises(ValueError):
+                fetch_pixel_range.fetch_and_extract_partitions(
+                    source=str(ota_zip),
+                    out_dir=out_dir,
+                    work_dir=work_dir,
+                    partitions=["vendor"],
+                    extractor=fake_extractor,
+                )
+
+    def test_extract_modules_slicing_and_stripping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext = root / "extracted"
+            # GMS Core APK + oat/ + 32-bit lib
+            gms_dir = ext / "product" / "priv-app" / "PrebuiltGmsCoreSc"
+            _make_mock_apk(gms_dir / "PrebuiltGmsCoreSc.apk", "com.google.android.gms")
+            (gms_dir / "oat" / "arm64").mkdir(parents=True)
+            (gms_dir / "oat" / "arm64" / "PrebuiltGmsCoreSc.odex").write_bytes(b"ODEX")
+            (gms_dir / "lib" / "armeabi-v7a").mkdir(parents=True)
+            (gms_dir / "lib" / "armeabi-v7a" / "lib32.so").write_bytes(b"32")
+            (gms_dir / "lib" / "arm64-v8a").mkdir(parents=True)
+            (gms_dir / "lib" / "arm64-v8a" / "lib64.so").write_bytes(b"64")
+
+            # Blocklisted SystemUIGoogle (must be ignored/rejected)
+            sysui_dir = ext / "system_ext" / "priv-app" / "SystemUIGoogle"
+            _make_mock_apk(sysui_dir / "SystemUIGoogle.apk", "com.android.systemui.google")
+
+            # Multi-package privapp permissions XML
+            perm_dir = ext / "product" / "etc" / "permissions"
+            perm_dir.mkdir(parents=True)
+            (perm_dir / "privapp-permissions-google.xml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+  <privapp-permissions package="com.google.android.gms">
+    <permission name="android.permission.DUMP"/>
+  </privapp-permissions>
+  <privapp-permissions package="com.unrelated.bloat">
+    <permission name="android.permission.REBOOT"/>
+  </privapp-permissions>
+</permissions>
+""",
+                encoding="utf-8",
+            )
+
+            staging = root / "staging"
+            rep = extract_modules.extract_all_modules(ext, REPO_ROOT / "recipes", staging)
+            self.assertIn("core_gms", rep["modules"])
+            self.assertTrue(len(rep["blocked_ignored"]) >= 1)
+            # oat/ & lib32 stripped; arm64 preserved
+            self.assertFalse(any(staging.rglob("*.odex")))
+            self.assertFalse(any("armeabi-v7a" in p.as_posix() for p in staging.rglob("*")))
+            self.assertTrue(any(p.name == "lib64.so" for p in staging.rglob("*.so")))
+            # XML permission sliced to ONLY com.google.android.gms
+            sliced_xml = staging / "core_gms" / "product" / "etc" / "permissions" / "privapp-permissions-aura-core_gms.xml"
+            self.assertTrue(sliced_xml.exists())
+            parsed = ET.parse(sliced_xml).getroot()
+            pkgs = [el.attrib["package"] for el in parsed.findall("privapp-permissions")]
+            self.assertEqual(pkgs, ["com.google.android.gms"])
+            # Curated feature XML emitted
+            feat_xml = staging / "core_gms" / "product" / "etc" / "sysconfig" / "aura-pixel-core_gms.xml"
+            self.assertTrue(feat_xml.exists())
+
+    def test_validate_payload_anti_bootloop_gates(self) -> None:
+        microg_cfg = tomllib.loads((REPO_ROOT / "sources" / "microg.toml").read_text(encoding="utf-8"))
+        good_pin = microg_cfg["pinned_cert_sha256"][0]
+
+        def make_clean_staging(staging: Path) -> None:
+            _make_mock_apk(staging / "core_gms" / "product" / "priv-app" / "GmsCore" / "GmsCore.apk", "com.google.android.gms")
+            _make_mock_apk(
+                staging / "google_webview" / "product" / "overlay" / "GoogleWebViewOverlay" / "GoogleWebViewOverlay.apk",
+                "com.google.android.overlay.googlewebview",
+                include_dex=False,
+                is_rro=True,
+            )
+            _make_mock_apk(
+                staging / "core_microg" / "product" / "priv-app" / "GmsCore" / "GmsCore.apk",
+                "com.google.android.gms",
+                cert_sha256=good_pin,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Clean passes (including DEX-less RRO overlay & pinned MicroG)
+            clean = root / "clean"
+            make_clean_staging(clean)
+            res = validate_payload.validate_staging(
+                clean, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertTrue(res["ok"], f"Expected clean pass, got: {res['errors']}")
+
+            # 2. Missing classes.dex in non-RRO APK
+            nodex = root / "nodex"
+            make_clean_staging(nodex)
+            _make_mock_apk(nodex / "gboard" / "product" / "app" / "LatinIMEGooglePrebuilt" / "LatinIMEGooglePrebuilt.apk", "com.google.android.inputmethod.latin", include_dex=False)
+            res = validate_payload.validate_staging(
+                nodex, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("classes.dex" in e for e in res["errors"]))
+
+            # 3. Leftover oat/ artifact
+            oat_bad = root / "oat"
+            make_clean_staging(oat_bad)
+            oat_file = oat_bad / "core_gms" / "product" / "priv-app" / "GmsCore" / "oat" / "arm64" / "GmsCore.odex"
+            oat_file.parent.mkdir(parents=True)
+            oat_file.write_bytes(b"ODEX")
+            res = validate_payload.validate_staging(
+                oat_bad, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("oat" in e for e in res["errors"]))
+
+            # 4. Missing non-optional <uses-library>
+            lib_bad = root / "lib_bad"
+            make_clean_staging(lib_bad)
+            _make_mock_apk(
+                lib_bad / "google_dialer" / "product" / "priv-app" / "GoogleDialer" / "GoogleDialer.apk",
+                "com.google.android.dialer",
+                uses_libraries=["com.google.android.dialer.support"],
+            )
+            res = validate_payload.validate_staging(
+                lib_bad, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("uses-library" in e for e in res["errors"]))
+
+            # 5. Forbidden vendor DT_NEEDED in arm64 ELF64 .so
+            so_bad = root / "so_bad"
+            make_clean_staging(so_bad)
+            _make_minimal_elf64_with_dt_needed(
+                so_bad / "core_gms" / "product" / "priv-app" / "GmsCore" / "lib" / "arm64-v8a" / "libfoo.so",
+                "libedgetpu_client.so",
+            )
+            res = validate_payload.validate_staging(
+                so_bad, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("DT_NEEDED" in e for e in res["errors"]))
+
+            # 6. Malformed XML
+            xml_bad = root / "xml_bad"
+            make_clean_staging(xml_bad)
+            bad_xml = xml_bad / "core_gms" / "product" / "etc" / "permissions" / "broken.xml"
+            bad_xml.parent.mkdir(parents=True)
+            bad_xml.write_text("<permissions><unclosed>", encoding="utf-8")
+            res = validate_payload.validate_staging(
+                xml_bad, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("malformed XML" in e for e in res["errors"]))
+
+            # 7. Blocklist hit
+            bl_bad = root / "bl_bad"
+            make_clean_staging(bl_bad)
+            _make_mock_apk(
+                bl_bad / "core_gms" / "system_ext" / "priv-app" / "SystemUIGoogle" / "SystemUIGoogle.apk",
+                "com.android.systemui.google",
+            )
+            res = validate_payload.validate_staging(
+                bl_bad, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("blocklist" in e for e in res["errors"]))
+
+            # 8. MicroG signing cert mismatch
+            mg_bad = root / "mg_bad"
+            make_clean_staging(mg_bad)
+            _make_mock_apk(
+                mg_bad / "core_microg" / "product" / "priv-app" / "GmsCore" / "GmsCore.apk",
+                "com.google.android.gms",
+                cert_sha256="00" * 32,
+            )
+            res = validate_payload.validate_staging(
+                mg_bad, REPO_ROOT / "recipes", REPO_ROOT / "sources" / "microg.toml", allow_test_microg_marker=True
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("MicroG cert pin" in e for e in res["errors"]))
+
+    def test_build_chunks_assemble_and_aura_cli_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staging = root / "staging"
+            # Create two modules with non-trivial compressible payloads
+            gms_apk = staging / "core_gms" / "product" / "priv-app" / "PrebuiltGmsCore" / "PrebuiltGmsCore.apk"
+            gms_apk.parent.mkdir(parents=True)
+            gms_apk.write_bytes(b"GMS_PAYLOAD_" * 5000)
+            wp_apk = staging / "pixel_wallpapers" / "product" / "priv-app" / "WallpaperPickerGoogle" / "WallpaperPickerGoogle.apk"
+            wp_apk.parent.mkdir(parents=True)
+            wp_apk.write_bytes(bytes((i * 37) % 256 for i in range(60000)))
+
+            dist = root / "dist"
+            build_rep = build_chunks.build_chunks_and_catalog(
+                staging_dir=staging,
+                out_dir=dist,
+                api_level=35,
+                release_tag="api35-20261220",
+                base_url="https://github.com/DEV-ICE-SOFTWARE-TECHNOLOGIES/AURA-GApps/releases/download/api35-20261220",
+                zstd_level=16,
+                sign_key_hex=TEST_SEED_HEX,
+            )
+            self.assertEqual(build_rep["ed25519_pubkey"], TEST_PUBKEY_HEX)
+            catalog_path = Path(str(build_rep["catalog_path"]))
+            sig_path = Path(str(build_rep["sig_path"]))
+            self.assertTrue(catalog_path.exists())
+            self.assertTrue(sig_path.exists())
+
+            asm_rep = assemble_packages.assemble_packages(
+                recipes_dir=REPO_ROOT / "recipes",
+                chunks_root=dist,
+                out_dir=root / "pkgs",
+                api_level=35,
+                date_tag="20261220",
+                ed25519_pubkey=TEST_PUBKEY_HEX,
+                catalog_url="https://github.com/DEV-ICE-SOFTWARE-TECHNOLOGIES/AURA-GApps/releases/latest/download/catalog-api35.toml",
+                addon_d_template=REPO_ROOT / "templates" / "70-aura-gapps.sh.in",
+                aura_bin=AURA_EXE if AURA_EXE.exists() else None,
+                profile="thin",
+                verify_with_aura=False,
+            )
+            offline_zip = Path(str(asm_rep["offline_zip"]))
+            online_zip = Path(str(asm_rep["online_zip"]))
+            self.assertTrue(offline_zip.exists())
+            self.assertTrue(online_zip.exists())
+            self.assertLess(online_zip.stat().st_size, offline_zip.stat().st_size)
+
+            if AURA_EXE.exists():
+                sig_hex = sig_path.read_text(encoding="utf-8").strip()
+                p_cat = subprocess.run(
+                    [str(AURA_EXE), "verify", str(catalog_path), "--pubkey", TEST_PUBKEY_HEX, "--sig", sig_hex],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(p_cat.returncode, 0, f"aura verify catalog failed: {p_cat.stdout}\n{p_cat.stderr}")
+
+                chunk_info = build_rep["chunks"][0]
+                chunk_file = dist / "chunks" / "api35" / chunk_info["filename"]
+                p_chk = subprocess.run(
+                    [str(AURA_EXE), "verify", str(chunk_file), "--sha256", chunk_info["sha256"]],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(p_chk.returncode, 0, f"aura verify chunk failed: {p_chk.stdout}\n{p_chk.stderr}")
+
+                p_off = subprocess.run([str(AURA_EXE), "inspect", str(offline_zip)], capture_output=True, text=True)
+                self.assertEqual(p_off.returncode, 0, f"aura inspect offline failed: {p_off.stdout}\n{p_off.stderr}")
+
+                p_on = subprocess.run([str(AURA_EXE), "inspect", str(online_zip)], capture_output=True, text=True)
+                self.assertEqual(p_on.returncode, 0, f"aura inspect online failed: {p_on.stdout}\n{p_on.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

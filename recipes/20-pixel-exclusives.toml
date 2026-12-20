@@ -1,0 +1,203 @@
+# 20 · Pixel Exclusives (Launcher, Wallpapers/Themes/Emoji, Sounds, Intelligence/ASI)
+
+schema_version = 1
+page_id = "pixel_exclusives"
+page_title = "2 · Pixel Exclusives"
+page_subtitle = "Wallpapers & Sounds work with BOTH GMS and MicroG."
+page_kind = "checklist"
+
+[[modules]]
+id = "pixel_launcher"
+item_id = "pixel_launcher"
+title = "Pixel Launcher"
+subtitle = "NexusLauncherRelease replacing AOSP Launcher3/Trebuchet"
+badge = "PIXEL"
+selected = true
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 38
+download_kb = 19200
+replaces_aosp = [
+  "/product/priv-app/Launcher3QuickStep",
+  "/product/priv-app/Trebuchet",
+  "/product/app/Launcher3",
+]
+
+[[modules.apps]]
+name = "NexusLauncherRelease"
+package_ids = ["com.google.android.apps.nexuslauncher"]
+folder_globs = ["priv-app/NexusLauncherRelease*", "priv-app/NexusLauncherPrebuilt*"]
+required = true
+
+[[modules]]
+id = "pixel_wallpapers"
+item_id = "pixel_wallpapers"
+title = "Pixel Wallpapers, Themes & Emoji Workshop"
+subtitle = "Works on GMS AND MicroG (no Play Services dependency)"
+badge = "FOSS OK"
+selected = true
+partition = "product"
+install_target = "system"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 64
+download_kb = 32000
+replaces_aosp = [
+  "/product/priv-app/ThemePicker",
+  "/product/app/ThemesStub",
+  "/product/app/WallpaperPicker2",
+  "/product/overlay/WallpapersOverlay",
+]
+
+[[modules.apps]]
+name = "WallpaperPickerGoogleRelease"
+package_ids = ["com.google.android.apps.wallpaper"]
+folder_globs = ["priv-app/WallpaperPickerGoogle*", "app/WallpaperPickerGoogle*"]
+required = false
+
+[[modules.apps]]
+name = "PixelLiveWallpaperPrebuilt"
+package_ids = ["com.google.pixel.livewallpaper"]
+folder_globs = ["priv-app/PixelLiveWallpaperPrebuilt*", "app/PixelLiveWallpaperPrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "PixelWallpapers"
+package_ids = ["com.breel.wallpapers*", "com.google.android.apps.wallpaper.pixel*"]
+folder_globs = ["app/PixelWallpapers*", "priv-app/PixelWallpapers*"]
+required = false
+
+[[modules.apps]]
+name = "PixelThemesStub"
+package_ids = ["com.google.android.apps.customization.pixel*"]
+folder_globs = ["app/PixelThemesStub*", "priv-app/PixelThemesStub*"]
+required = false
+
+[[modules.apps]]
+name = "EmojiWallpaper"
+package_ids = ["com.google.android.apps.emojiwallpaper"]
+folder_globs = ["app/EmojiWallpaper*", "priv-app/EmojiWallpaper*"]
+required = false
+
+[[modules.apps]]
+name = "CinematicWallpaper"
+package_ids = ["com.google.android.wallpaper.effects"]
+folder_globs = ["priv-app/CinematicWallpaper*", "priv-app/WallpaperEffect*"]
+required = false
+
+[[modules.apps]]
+name = "MicropaperPrebuilt"
+package_ids = ["com.google.android.apps.wallpaper.micro"]
+folder_globs = ["app/MicropaperPrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "ThemePickerOverlays"
+package_ids = ["com.google.android.overlay.themepicker*"]
+folder_globs = ["overlay/ThemePicker*"]
+required = false
+is_rro = true
+
+[[modules]]
+id = "pixel_sounds"
+item_id = "pixel_sounds"
+title = "Pixel Sounds & Media"
+subtitle = "SoundPicker + curated Pixel ringtones, alarms & notifications"
+badge = "FOSS OK"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 28
+download_kb = 18500
+replaces_aosp = ["/product/priv-app/SoundPicker"]
+extra_paths = [
+  "media/audio",
+]
+
+[[modules.apps]]
+name = "SoundPickerPrebuilt"
+package_ids = ["com.google.android.soundpicker"]
+folder_globs = ["priv-app/SoundPickerPrebuilt*", "app/SoundPickerPrebuilt*"]
+required = false
+
+[[modules]]
+id = "pixel_intelligence"
+item_id = "pixel_intelligence"
+title = "Pixel Intelligence (ASI) & Utilities"
+subtitle = "DevicePersonalizationPrebuilt + libhwinfo, Recorder, Wellbeing, Markup"
+badge = "PIXEL"
+selected = false
+partition = "system_ext"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 72
+download_kb = 41000
+replaces_aosp = [
+  "/system_ext/priv-app/StorageManager",
+  "/system_ext/priv-app/SettingsIntelligence",
+]
+extra_paths = [
+  "framework/libhwinfo.jar",
+  "etc/permissions/libhwinfo.xml",
+]
+curated_features = [
+  "com.google.android.as.SUPPORTED",
+  "com.google.android.feature.ASI_MINIMAL",
+]
+
+[[modules.apps]]
+name = "DevicePersonalizationPrebuiltPixel"
+package_ids = ["com.google.android.as"]
+folder_globs = ["priv-app/DevicePersonalizationPrebuiltPixel*"]
+required = false
+
+[[modules.apps]]
+name = "RecorderPrebuilt"
+package_ids = ["com.google.android.apps.recorder"]
+folder_globs = ["app/RecorderPrebuilt*", "priv-app/RecorderPrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "MarkupGoogle"
+package_ids = ["com.google.android.markup"]
+folder_globs = ["app/MarkupGoogle*"]
+required = false
+
+[[modules.apps]]
+name = "SoundAmplifierPrebuilt"
+package_ids = ["com.google.android.accessibility.soundamplifier"]
+folder_globs = ["app/SoundAmplifierPrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "ScribePrebuilt"
+package_ids = ["com.google.audio.hearing.visualization.accessibility.scribe"]
+folder_globs = ["priv-app/ScribePrebuilt*", "app/ScribePrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "WellbeingPrebuilt"
+package_ids = ["com.google.android.apps.wellbeing"]
+folder_globs = ["priv-app/WellbeingPrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "StorageManagerGoogle"
+package_ids = ["com.google.android.storagemanager"]
+folder_globs = ["priv-app/StorageManagerGoogle*"]
+required = false
+
+[[modules.apps]]
+name = "SettingsIntelligenceGooglePrebuilt"
+package_ids = ["com.google.android.settings.intelligence"]
+folder_globs = ["priv-app/SettingsIntelligenceGooglePrebuilt*"]
+required = false

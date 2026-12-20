@@ -1,0 +1,47 @@
+# 01 · MicroG FOSS Core (Purist Integration with Signature-Spoofing Gate)
+
+schema_version = 1
+page_id = "core_tier"
+page_title = "1 · Core Framework"
+page_subtitle = "Select Google Mobile Services or FOSS MicroG (mutually exclusive)."
+page_kind = "checklist"
+
+[[modules]]
+id = "core_microg"
+item_id = "tier_microg"
+title = "MicroG FOSS Core + Companion"
+subtitle = "Open-source GMS layer (requires ROM signature spoofing)"
+badge = "FOSS"
+selected = false
+radio_group = "core_tier"
+partition = "product"
+install_target = "system"
+requires_gms = false
+requires_signature_spoofing = true
+conflicts = ["tier_core"]
+depends = []
+size_mb = 42
+download_kb = 21500
+replaces_aosp = []
+
+curated_features = [
+  "com.google.android.feature.MICROG_CORE",
+]
+
+[[modules.apps]]
+name = "GmsCore"
+package_ids = ["com.google.android.gms"]
+folder_globs = ["priv-app/GmsCore*"]
+required = true
+
+[[modules.apps]]
+name = "GsfProxy"
+package_ids = ["com.google.android.gsf"]
+folder_globs = ["priv-app/GsfProxy*"]
+required = false
+
+[[modules.apps]]
+name = "FakeStore"
+package_ids = ["com.android.vending"]
+folder_globs = ["priv-app/FakeStore*", "priv-app/Companion*"]
+required = true

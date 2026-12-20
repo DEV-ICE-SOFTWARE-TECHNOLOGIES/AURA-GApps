@@ -1,0 +1,112 @@
+# 00 · Google Core Foundation (GMS, GSF, Play Store, Core Permissions & Sysconfig)
+# Matching is strictly Android Package-ID based (with folder-glob fallback) — year-agnostic for API 34–37.
+
+schema_version = 1
+page_id = "core_tier"
+page_title = "1 · Core Framework"
+page_subtitle = "Select Google Mobile Services or FOSS MicroG (mutually exclusive)."
+page_kind = "checklist"
+
+[[modules]]
+id = "core_gms"
+item_id = "tier_core"
+title = "Google Core (GMS + Play Store)"
+subtitle = "GMS Core, GSF, Phonesky, ConfigUpdater & sliced core permissions"
+badge = "CORE"
+selected = true
+radio_group = "core_tier"
+partition = "product"
+install_target = "system"
+requires_gms = false
+requires_signature_spoofing = false
+conflicts = ["tier_microg"]
+depends = []
+size_mb = 180
+download_kb = 84000
+replaces_aosp = []
+
+permission_sources = [
+  "etc/permissions/privapp-permissions*",
+  "etc/default-permissions/default-permissions*",
+  "etc/permissions/split-permissions-google*",
+  "etc/sysconfig/google-hiddenapi-package-whitelist*",
+  "etc/sysconfig/google-staged-installer-whitelist*",
+  "etc/preferred-apps/preferred_apps_google*",
+  "etc/sysconfig/google.xml",
+]
+
+curated_features = [
+  "com.google.android.feature.GOOGLE_BUILD",
+  "com.google.android.feature.GOOGLE_EXPERIENCE",
+]
+
+[[modules.apps]]
+name = "PrebuiltGmsCore"
+package_ids = ["com.google.android.gms"]
+folder_globs = ["priv-app/PrebuiltGmsCore*"]
+required = true
+
+[[modules.apps]]
+name = "GoogleServicesFramework"
+package_ids = ["com.google.android.gsf"]
+folder_globs = ["priv-app/GoogleServicesFramework*"]
+required = true
+
+[[modules.apps]]
+name = "Phonesky"
+package_ids = ["com.android.vending"]
+folder_globs = ["priv-app/Phonesky*"]
+required = true
+
+[[modules.apps]]
+name = "GoogleOneTimeInitializer"
+package_ids = ["com.google.android.onetimeinitializer"]
+folder_globs = ["priv-app/GoogleOneTimeInitializer*"]
+required = false
+
+[[modules.apps]]
+name = "ConfigUpdater"
+package_ids = ["com.google.android.configupdater"]
+folder_globs = ["priv-app/ConfigUpdater*"]
+required = false
+
+[[modules.apps]]
+name = "PartnerSetupPrebuilt"
+package_ids = ["com.google.android.partnersetup"]
+folder_globs = ["priv-app/PartnerSetupPrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "GoogleRestorePrebuilt"
+package_ids = ["com.google.android.apps.restore"]
+folder_globs = ["priv-app/GoogleRestorePrebuilt*"]
+required = false
+
+[[modules.apps]]
+name = "AndroidPlatformServices"
+package_ids = ["com.google.android.ext.services"]
+folder_globs = ["priv-app/AndroidPlatformServices*"]
+required = false
+
+[[modules]]
+id = "setup_wizard"
+item_id = "setup_wizard"
+title = "Google Setup Wizard"
+subtitle = "Optional Pixel first-boot setup flow (Clean-Flash only)"
+badge = "OPT"
+selected = false
+partition = "system_ext"
+install_target = "system"
+requires_gms = true
+requires_signature_spoofing = false
+conflicts = ["tier_microg"]
+depends = ["tier_core"]
+size_mb = 28
+download_kb = 14000
+replaces_aosp = ["/system_ext/priv-app/Provision"]
+
+[[modules.apps]]
+name = "SetupWizardPrebuilt"
+package_ids = ["com.google.android.setupwizard"]
+folder_globs = ["priv-app/SetupWizardPrebuilt*"]
+required = false

@@ -1,0 +1,49 @@
+name: Validate Recipes & Zero-Blob Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  zero-blob-gate:
+    name: Zero-Blob Hygiene Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject tracked proprietary binaries or keystores
+        run: |
+          set -euo pipefail
+          BAD=$(git ls-files | grep -iE '\.(apk|jar|so|ko|odex|vdex|art|img|zip|jks|keystore|p12|pk8|tar\.zst|tar\.lz4)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Forbidden binary/blob files tracked in Git:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "Zero-Blob check passed."
+
+  validate-and-test:
+    name: TOML Lint, Shell Check & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install optional crypto & zstd test dependencies
+        run: python3 -m pip install --upgrade pip cryptography zstandard
+      - name: Validate TOML files & addon.d-v2 template syntax
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, tomllib
+          for p in sorted(list(pathlib.Path("sources").glob("*.toml")) + list(pathlib.Path("recipes").glob("*.toml"))):
+              tomllib.loads(p.read_text(encoding="utf-8"))
+              print(f"OK {p}")
+          PY
+          sh -n templates/70-aura-gapps.sh.in
+      - name: Run synthetic fixture unit tests
+        run: python3 -m unittest discover -s tests -v

@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""HTTP-Range CrAU payload.bin extractor for Google Pixel Full-OTA images.
+
+Streams only `product`, `system_ext`, and `system` sequentially (extract-and-burn):
+each temporary `.img` is deleted immediately after allowlist extraction so runner
+peak disk usage stays well below 2.5 GB. `vendor`, `odm`, `system_dlkm`, `radio`,
+and `bootloader` are NEVER downloaded.
+
+Supports both remote HTTPS URLs (HTTP Range requests) and local OTA `.zip` paths
+for offline fixture testing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bz2
+import hashlib
+import json
+import lzma
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable
+
+try:
+    import compression.zstd as py_zstd  # Python 3.14+
+except ImportError:  # pragma: no cover
+    py_zstd = None  # type: ignore[assignment]
+
+try:
+    import zstandard as zstd_pkg  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    zstd_pkg = None
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+CRAU_MAGIC = b"CrAU"
+CRAU_VERSION_V2 = 2
+ALLOWED_PARTITIONS = ("product", "system_ext", "system")
+
+# AOSP update_metadata.proto InstallOperation::Type
+OP_REPLACE = 0
+OP_REPLACE_BZ = 1
+OP_ZERO = 6
+OP_REPLACE_XZ = 8
+OP_ZSTD = 14
+
+
+@dataclass
+class ZipEntryRange:
+    name: str
+    compression_method: int
+    compressed_size: int
+    uncompressed_size: int
+    local_header_offset: int
+    data_offset: int
+
+
+@dataclass
+class Extent:
+    start_block: int
+    num_blocks: int
+
+
+@dataclass
+class InstallOperation:
+    op_type: int
+    data_offset: int
+    data_length: int
+    dst_extents: list[Extent] = field(default_factory=list)
+
+
+@dataclass
+class PartitionPlan:
+    name: str
+    size: int
+    expected_sha256: str | None
+    operations: list[InstallOperation] = field(default_factory=list)
+
+
+@dataclass
+class PayloadManifest:
+    version: int
+    block_size: int
+    manifest_size: int
+    metadata_signature_size: int
+    data_blob_offset: int
+    partitions: dict[str, PartitionPlan]
+
+
+class RangeSource:
+    """Abstract random-access byte-range reader over HTTP(S) or a local file."""
+
+    def __init__(self, target: str) -> None:
+        self.target = target
+        self.is_remote = target.startswith(("http://", "https://"))
+        self.bytes_fetched = 0
+        self._size: int | None = None
+        self._fh = None
+        if not self.is_remote:
+            p = Path(target)
+            self._size = p.stat().st_size
+            self._fh = p.open("rb")
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __enter__(self) -> "RangeSource":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    @property
+    def total_size(self) -> int:
+        if self._size is not None:
+            return self._size
+        req = urllib.request.Request(
+            self.target,
+            method="HEAD",
+            headers={"User-Agent": "AURA-GApps-RangeFetcher/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            cl = resp.headers.get("Content-Length")
+            if not cl:
+                raise RuntimeError(f"Remote server did not return Content-Length for {self.target}")
+            self._size = int(cl)
+            return self._size
+
+    def read_range(self, start: int, end_inclusive: int) -> bytes:
+        if end_inclusive < start:
+            return b""
+        length = end_inclusive - start + 1
+        if not self.is_remote:
+            assert self._fh is not None
+            self._fh.seek(start)
+            data = self._fh.read(length)
+            if len(data) != length:
+                raise RuntimeError(f"Short local read at {start}..{end_inclusive}: got {len(data)}")
+            self.bytes_fetched += len(data)
+            return data
+        req = urllib.request.Request(
+            self.target,
+            headers={
+                "Range": f"bytes={start}-{end_inclusive}",
+                "User-Agent": "AURA-GApps-RangeFetcher/1.0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            if resp.status not in (200, 206):
+                raise RuntimeError(f"Unexpected HTTP {resp.status} for range {start}-{end_inclusive}")
+            data = resp.read()
+            if resp.status == 200 and len(data) > length:
+                data = data[start : start + length]
+            if len(data) != length:
+                raise RuntimeError(f"Short HTTP range read: expected {length}, got {len(data)}")
+            self.bytes_fetched += len(data)
+            return data
+
+
+# ── Minimal Pure-Python Protobuf Wire Decoder (zero external deps) ────────────
+
+def _read_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
+    shift = 0
+    val = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("Truncated protobuf varint")
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 70:
+            raise ValueError("Protobuf varint too long")
+
+
+def _iter_proto_fields(buf: bytes | memoryview) -> Iterable[tuple[int, int, int | bytes]]:
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _read_varint(buf, pos)
+        field_no = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val, pos = _read_varint(buf, pos)
+            yield field_no, wire_type, val
+        elif wire_type == 2:
+            length, pos = _read_varint(buf, pos)
+            end = pos + length
+            if end > n:
+                raise ValueError("Truncated length-delimited protobuf field")
+            yield field_no, wire_type, bytes(buf[pos:end])
+            pos = end
+        elif wire_type == 5:
+            end = pos + 4
+            if end > n:
+                raise ValueError("Truncated fixed32 protobuf field")
+            yield field_no, wire_type, bytes(buf[pos:end])
+            pos = end
+        elif wire_type == 1:
+            end = pos + 8
+            if end > n:
+                raise ValueError("Truncated fixed64 protobuf field")
+            yield field_no, wire_type, bytes(buf[pos:end])
+            pos = end
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type}")
+
+
+def _parse_extent(data: bytes) -> Extent:
+    start_block = 0
+    num_blocks = 0
+    for fno, wt, val in _iter_proto_fields(data):
+        if fno == 1 and wt == 0:
+            start_block = int(val)
+        elif fno == 2 and wt == 0:
+            num_blocks = int(val)
+    return Extent(start_block=start_block, num_blocks=num_blocks)
+
+
+def _parse_operation(data: bytes) -> InstallOperation:
+    op_type = 0
+    data_offset = 0
+    data_length = 0
+    dst_extents: list[Extent] = []
+    for fno, wt, val in _iter_proto_fields(data):
+        if fno == 1 and wt == 0:
+            op_type = int(val)
+        elif fno == 2 and wt == 0:
+            data_offset = int(val)
+        elif fno == 3 and wt == 0:
+            data_length = int(val)
+        elif fno == 6 and wt == 2:
+            dst_extents.append(_parse_extent(bytes(val)))
+    return InstallOperation(
+        op_type=op_type,
+        data_offset=data_offset,
+        data_length=data_length,
+        dst_extents=dst_extents,
+    )
+
+
+def _parse_partition_info(data: bytes) -> tuple[int, str | None]:
+    size = 0
+    digest: str | None = None
+    for fno, wt, val in _iter_proto_fields(data):
+        if fno == 1 and wt == 0:
+            size = int(val)
+        elif fno == 2 and wt == 2:
+            digest = bytes(val).hex()
+    return size, digest
+
+
+def _parse_partition_update(data: bytes) -> PartitionPlan:
+    name = ""
+    size = 0
+    expected_sha256: str | None = None
+    ops: list[InstallOperation] = []
+    for fno, wt, val in _iter_proto_fields(data):
+        if fno == 1 and wt == 2:
+            name = bytes(val).decode("utf-8")
+        elif fno == 7 and wt == 2:
+            size, expected_sha256 = _parse_partition_info(bytes(val))
+        elif fno == 8 and wt == 2:
+            ops.append(_parse_operation(bytes(val)))
+    return PartitionPlan(
+        name=name,
+        size=size,
+        expected_sha256=expected_sha256,
+        operations=ops,
+    )
+
+
+def parse_delta_archive_manifest(manifest_bytes: bytes) -> tuple[int, dict[str, PartitionPlan]]:
+    block_size = 4096
+    partitions: dict[str, PartitionPlan] = {}
+    for fno, wt, val in _iter_proto_fields(manifest_bytes):
+        if fno == 3 and wt == 0:
+            block_size = int(val)
+        elif fno == 13 and wt == 2:
+            part = _parse_partition_update(bytes(val))
+            partitions[part.name] = part
+    return block_size, partitions
+
+
+# ── ZIP EOCD + Central Directory Range Locator ───────────────────────────────
+
+def find_zip_entry(src: RangeSource, target_name: str, tail_window: int = 128 * 1024) -> ZipEntryRange:
+    total = src.total_size
+    read_len = min(total, tail_window)
+    tail_start = total - read_len
+    tail = src.read_range(tail_start, total - 1)
+
+    eocd_pos = -1
+    for i in range(len(tail) - 22, -1, -1):
+        if tail[i : i + 4] == b"PK\x05\x06":
+            comment_len = struct.unpack_from("<H", tail, i + 20)[0]
+            if i + 22 + comment_len == len(tail):
+                eocd_pos = i
+                break
+    if eocd_pos < 0:
+        raise RuntimeError("ZIP EOCD signature not found in archive tail")
+
+    cd_size, cd_offset = struct.unpack_from("<II", tail, eocd_pos + 12)
+    # Check ZIP64 EOCD locator immediately preceding EOCD
+    if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+        loc_pos = eocd_pos - 20
+        if loc_pos >= 0 and tail[loc_pos : loc_pos + 4] == b"PK\x06\x07":
+            z64_offset = struct.unpack_from("<Q", tail, loc_pos + 8)[0]
+            z64_rec = src.read_range(z64_offset, z64_offset + 55)
+            if z64_rec[:4] != b"PK\x06\x06":
+                raise RuntimeError("Invalid ZIP64 EOCD record")
+            cd_size, cd_offset = struct.unpack_from("<QQ", z64_rec, 40)
+
+    cd_bytes = src.read_range(cd_offset, cd_offset + cd_size - 1)
+    pos = 0
+    while pos + 46 <= len(cd_bytes):
+        if cd_bytes[pos : pos + 4] != b"PK\x01\x02":
+            break
+        comp_method = struct.unpack_from("<H", cd_bytes, pos + 10)[0]
+        comp_size, uncomp_size = struct.unpack_from("<II", cd_bytes, pos + 20)
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", cd_bytes, pos + 28)
+        local_offset = struct.unpack_from("<I", cd_bytes, pos + 42)[0]
+        name = cd_bytes[pos + 46 : pos + 46 + name_len].decode("utf-8", errors="replace")
+        extra = cd_bytes[pos + 46 + name_len : pos + 46 + name_len + extra_len]
+
+        # Parse ZIP64 extra field (header id 0x0001) if needed
+        ep = 0
+        while ep + 4 <= len(extra):
+            hid, hsz = struct.unpack_from("<HH", extra, ep)
+            ep += 4
+            if hid == 0x0001:
+                zp = ep
+                if uncomp_size == 0xFFFFFFFF and zp + 8 <= ep + hsz:
+                    uncomp_size = struct.unpack_from("<Q", extra, zp)[0]
+                    zp += 8
+                if comp_size == 0xFFFFFFFF and zp + 8 <= ep + hsz:
+                    comp_size = struct.unpack_from("<Q", extra, zp)[0]
+                    zp += 8
+                if local_offset == 0xFFFFFFFF and zp + 8 <= ep + hsz:
+                    local_offset = struct.unpack_from("<Q", extra, zp)[0]
+                    zp += 8
+            ep += hsz
+
+        if name == target_name:
+            lhdr = src.read_range(local_offset, local_offset + 29)
+            if lhdr[:4] != b"PK\x03\x04":
+                raise RuntimeError(f"Invalid local file header for '{target_name}'")
+            l_name_len, l_extra_len = struct.unpack_from("<HH", lhdr, 26)
+            data_offset = local_offset + 30 + l_name_len + l_extra_len
+            return ZipEntryRange(
+                name=name,
+                compression_method=comp_method,
+                compressed_size=comp_size,
+                uncompressed_size=uncomp_size,
+                local_header_offset=local_offset,
+                data_offset=data_offset,
+            )
+        pos += 46 + name_len + extra_len + comment_len
+
+    raise RuntimeError(f"Entry '{target_name}' not found in OTA ZIP central directory")
+
+
+def read_payload_manifest(src: RangeSource, payload_offset: int) -> PayloadManifest:
+    hdr = src.read_range(payload_offset, payload_offset + 23)
+    if hdr[:4] != CRAU_MAGIC:
+        raise RuntimeError(f"Invalid payload.bin magic: {hdr[:4]!r}")
+    version, manifest_size, meta_sig_size = struct.unpack_from(">QQI", hdr, 4)
+    if version != CRAU_VERSION_V2:
+        raise RuntimeError(f"Unsupported CrAU version {version} (expected {CRAU_VERSION_V2})")
+    manifest_start = payload_offset + 24
+    manifest_bytes = src.read_range(manifest_start, manifest_start + manifest_size - 1)
+    block_size, partitions = parse_delta_archive_manifest(manifest_bytes)
+    data_blob_offset = manifest_start + manifest_size + meta_sig_size
+    return PayloadManifest(
+        version=version,
+        block_size=block_size,
+        manifest_size=manifest_size,
+        metadata_signature_size=meta_sig_size,
+        data_blob_offset=data_blob_offset,
+        partitions=partitions,
+    )
+
+
+def _decompress_op_payload(op_type: int, raw: bytes) -> bytes:
+    if op_type == OP_REPLACE:
+        return raw
+    if op_type == OP_REPLACE_BZ:
+        return bz2.decompress(raw)
+    if op_type == OP_REPLACE_XZ:
+        return lzma.decompress(raw)
+    if op_type == OP_ZSTD:
+        if py_zstd is not None:
+            return py_zstd.decompress(raw)
+        if zstd_pkg is not None:
+            return zstd_pkg.ZstdDecompressor().decompress(raw)
+        if shutil.which("zstd"):
+            proc = subprocess.run(["zstd", "-d", "-c"], input=raw, capture_output=True, check=True)
+            return proc.stdout
+        raise RuntimeError("ZSTD operation encountered but no zstd decoder is available")
+    raise RuntimeError(f"Unsupported CrAU InstallOperation type {op_type}")
+
+
+def reconstruct_partition_image(
+    src: RangeSource,
+    manifest: PayloadManifest,
+    partition_name: str,
+    out_img: Path,
+) -> tuple[int, str]:
+    if partition_name not in ALLOWED_PARTITIONS:
+        raise ValueError(f"Refusing to download non-allowlisted partition '{partition_name}'")
+    plan = manifest.partitions.get(partition_name)
+    if plan is None:
+        raise KeyError(f"Partition '{partition_name}' not present in payload.bin manifest")
+
+    out_img.parent.mkdir(parents=True, exist_ok=True)
+    block_size = manifest.block_size
+    with out_img.open("wb") as fh:
+        fh.truncate(plan.size)
+        for op in plan.operations:
+            if op.op_type == OP_ZERO:
+                zero_chunk = b"\x00" * block_size
+                for ext in op.dst_extents:
+                    fh.seek(ext.start_block * block_size)
+                    for _ in range(ext.num_blocks):
+                        fh.write(zero_chunk)
+                continue
+            start = manifest.data_blob_offset + op.data_offset
+            raw = src.read_range(start, start + op.data_length - 1)
+            decoded = _decompress_op_payload(op.op_type, raw)
+            cursor = 0
+            for ext in op.dst_extents:
+                length = ext.num_blocks * block_size
+                fh.seek(ext.start_block * block_size)
+                chunk = decoded[cursor : cursor + length]
+                if len(chunk) < length:
+                    chunk = chunk + (b"\x00" * (length - len(chunk)))
+                fh.write(chunk)
+                cursor += length
+
+    hasher = hashlib.sha256()
+    with out_img.open("rb") as fh:
+        while True:
+            buf = fh.read(1024 * 1024)
+            if not buf:
+                break
+            hasher.update(buf)
+    actual_sha = hasher.hexdigest()
+    if plan.expected_sha256 and actual_sha != plan.expected_sha256:
+        raise RuntimeError(
+            f"SHA-256 mismatch for partition '{partition_name}': "
+            f"expected {plan.expected_sha256}, got {actual_sha}"
+        )
+    return plan.size, actual_sha
+
+
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    for p in root.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def default_image_extractor(partition_name: str, img_path: Path, extract_dir: Path) -> None:
+    """Extract allowlisted partition contents using fsck.erofs (preferred) or debugfs."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.which("fsck.erofs"):
+        cmd = ["fsck.erofs", f"--extract={extract_dir}", str(img_path)]
+        subprocess.run(cmd, check=True)
+        return
+    if shutil.which("debugfs"):
+        target = "/"
+        if partition_name == "system":
+            # Only permissions & sysconfig are required from /system
+            for sub in ("/system/etc/permissions", "/system/etc/sysconfig"):
+                dst = extract_dir / sub.lstrip("/")
+                dst.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["debugfs", "-R", f"rdump {sub} {dst.parent}", str(img_path)],
+                    check=False,
+                )
+            return
+        subprocess.run(
+            ["debugfs", "-R", f"rdump {target} {extract_dir}", str(img_path)],
+            check=True,
+        )
+        return
+    raise RuntimeError("Neither fsck.erofs nor debugfs is installed to unpack partition images")
+
+
+def _prune_system_partition(system_dir: Path) -> None:
+    """Keep only etc/permissions and etc/sysconfig from system partition."""
+    keep_prefixes = (
+        "etc/permissions",
+        "etc/sysconfig",
+        "system/etc/permissions",
+        "system/etc/sysconfig",
+    )
+    if not system_dir.exists():
+        return
+    for p in sorted(system_dir.rglob("*"), reverse=True):
+        rel = p.relative_to(system_dir).as_posix()
+        if p.is_file() and not any(rel == k or rel.startswith(k + "/") for k in keep_prefixes):
+            p.unlink()
+        elif p.is_dir() and not any(p.iterdir()):
+            p.rmdir()
+
+
+def fetch_and_extract_partitions(
+    source: str,
+    out_dir: Path,
+    work_dir: Path,
+    partitions: Iterable[str] = ALLOWED_PARTITIONS,
+    extractor: Callable[[str, Path, Path], None] | None = None,
+    max_peak_mb: float = 2500.0,
+) -> dict[str, object]:
+    """Run sequential extract-and-burn extraction over allowed partitions."""
+    req_parts = list(partitions)
+    for part in req_parts:
+        if part not in ALLOWED_PARTITIONS:
+            raise ValueError(f"Forbidden partition requested: '{part}' (allowed: {ALLOWED_PARTITIONS})")
+
+    extract_fn = extractor or default_image_extractor
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    peak_bytes = 0
+    results: dict[str, dict[str, object]] = {}
+
+    with RangeSource(source) as src:
+        entry = find_zip_entry(src, "payload.bin")
+        if entry.compression_method != 0:
+            raise RuntimeError(
+                f"payload.bin must be STORE-compressed (method 0), got {entry.compression_method}"
+            )
+        manifest = read_payload_manifest(src, entry.data_offset)
+        for part in req_parts:
+            if part not in manifest.partitions:
+                continue
+            img_path = work_dir / f"{part}.img"
+            try:
+                size, sha = reconstruct_partition_image(src, manifest, part, img_path)
+                peak_bytes = max(peak_bytes, _dir_size_bytes(work_dir) + _dir_size_bytes(out_dir))
+                part_out = out_dir / part
+                extract_fn(part, img_path, part_out)
+                if part == "system":
+                    _prune_system_partition(part_out)
+                results[part] = {
+                    "size_bytes": size,
+                    "sha256": sha,
+                    "extracted_to": str(part_out),
+                }
+            finally:
+                # Extract-and-burn: delete temporary image immediately
+                if img_path.exists():
+                    img_path.unlink()
+            peak_bytes = max(peak_bytes, _dir_size_bytes(work_dir) + _dir_size_bytes(out_dir))
+
+        fetched = src.bytes_fetched
+
+    peak_mb = round(peak_bytes / (1024 * 1024), 3)
+    if peak_mb > max_peak_mb:
+        raise RuntimeError(f"Peak disk usage {peak_mb:.2f} MB exceeded limit {max_peak_mb:.2f} MB")
+
+    return {
+        "source": source,
+        "bytes_fetched": fetched,
+        "peak_disk_mb": peak_mb,
+        "partitions": results,
+    }
+
+
+def _resolve_device_url(devices_toml: Path, api_level: int) -> str:
+    if tomllib is None:
+        raise RuntimeError("Python 3.11+ tomllib is required")
+    data = tomllib.loads(devices_toml.read_text(encoding="utf-8"))
+    for dev in data.get("devices", []):
+        if int(dev["api_level"]) == api_level:
+            return str(dev["ota_url"])
+    raise KeyError(f"API level {api_level} not found in {devices_toml}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="HTTP-Range CrAU Pixel Full-OTA extractor")
+    src_group = ap.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--source", help="Remote Pixel Full-OTA HTTPS URL or local .zip path")
+    src_group.add_argument("--api-level", type=int, help="Look up OTA URL from sources/pixel-devices.toml")
+    ap.add_argument("--devices-toml", type=Path, default=Path("sources/pixel-devices.toml"))
+    ap.add_argument("--out-dir", type=Path, required=True, help="Destination directory for extracted trees")
+    ap.add_argument("--work-dir", type=Path, default=Path("work/images"), help="Temp dir for single .img")
+    ap.add_argument(
+        "--partitions",
+        nargs="+",
+        default=list(ALLOWED_PARTITIONS),
+        help="Partitions to stream (subset of product system_ext system)",
+    )
+    ap.add_argument("--max-peak-mb", type=float, default=2500.0)
+    ap.add_argument("--report-json", type=Path, default=None)
+    args = ap.parse_args()
+
+    source = args.source or _resolve_device_url(args.devices_toml, args.api_level)
+    report = fetch_and_extract_partitions(
+        source=source,
+        out_dir=args.out_dir,
+        work_dir=args.work_dir,
+        partitions=args.partitions,
+        max_peak_mb=args.max_peak_mb,
+    )
+    text = json.dumps(report, indent=2)
+    print(text)
+    if args.report_json:
+        args.report_json.parent.mkdir(parents=True, exist_ok=True)
+        args.report_json.write_text(text + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

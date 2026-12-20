@@ -1,0 +1,185 @@
+# 10 · Google System AOSP Replacements
+
+schema_version = 1
+page_id = "google_system"
+page_title = "3 · Google System Replacements"
+page_subtitle = "Clean AOSP replacements with exact net-delta accounting."
+page_kind = "checklist"
+
+[[modules]]
+id = "google_dialer"
+item_id = "google_dialer"
+title = "Google Dialer"
+subtitle = "Includes dialer support JAR & call-recording feature XML"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 48
+download_kb = 26400
+replaces_aosp = ["/product/priv-app/Dialer"]
+extra_paths = [
+  "framework/com.google.android.dialer.support.jar",
+  "etc/permissions/com.google.android.dialer.support.xml",
+]
+curated_features = [
+  "com.google.android.apps.dialer.SUPPORTED",
+  "com.google.android.apps.dialer.call_recording_audio",
+]
+
+[[modules.apps]]
+name = "GoogleDialer"
+package_ids = ["com.google.android.dialer"]
+folder_globs = ["priv-app/GoogleDialer*"]
+required = true
+
+[[modules]]
+id = "google_messages"
+item_id = "google_messages"
+title = "Google Messages"
+subtitle = "PrebuiltBugle replacing AOSP Messaging"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 74
+download_kb = 39000
+replaces_aosp = ["/product/priv-app/messaging", "/product/app/messaging"]
+
+[[modules.apps]]
+name = "PrebuiltBugle"
+package_ids = ["com.google.android.apps.messaging"]
+folder_globs = ["priv-app/PrebuiltBugle*", "app/PrebuiltBugle*"]
+required = true
+
+[[modules]]
+id = "google_contacts"
+item_id = "google_contacts"
+title = "Google Contacts"
+subtitle = "Replaces AOSP Contacts"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 26
+download_kb = 14000
+replaces_aosp = ["/product/priv-app/Contacts", "/product/app/Contacts"]
+
+[[modules.apps]]
+name = "GoogleContacts"
+package_ids = ["com.google.android.contacts"]
+folder_globs = ["app/GoogleContacts*", "priv-app/GoogleContacts*"]
+required = true
+
+[[modules]]
+id = "gboard"
+item_id = "gboard"
+title = "Gboard + Offline Dictionaries"
+subtitle = "LatinIMEGooglePrebuilt with d3_lms language models"
+badge = "FOSS OK"
+selected = true
+partition = "product"
+install_target = "system"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 62
+download_kb = 36800
+replaces_aosp = ["/product/app/LatinIME"]
+extra_paths = [
+  "usr/share/ime/google/d3_lms",
+]
+
+[[modules.apps]]
+name = "LatinIMEGooglePrebuilt"
+package_ids = ["com.google.android.inputmethod.latin"]
+folder_globs = ["app/LatinIMEGooglePrebuilt*"]
+required = true
+
+[[modules]]
+id = "google_webview"
+item_id = "google_webview"
+title = "Google WebView + Trichrome Stubs"
+subtitle = "WebViewGoogle-Stub, TrichromeLibrary-Stub & GoogleWebViewOverlay"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 56
+download_kb = 28000
+replaces_aosp = ["/product/app/webview"]
+
+[[modules.apps]]
+name = "WebViewGoogle-Stub"
+package_ids = ["com.google.android.webview"]
+folder_globs = ["app/WebViewGoogle*"]
+required = true
+
+[[modules.apps]]
+name = "TrichromeLibrary-Stub"
+package_ids = ["com.google.android.trichromelibrary"]
+folder_globs = ["app/TrichromeLibrary*"]
+required = false
+
+[[modules.apps]]
+name = "GoogleWebViewOverlay"
+package_ids = ["com.google.android.overlay.googlewebview"]
+folder_globs = ["overlay/GoogleWebViewOverlay*"]
+required = false
+is_rro = true
+
+[[modules]]
+id = "google_velvet"
+item_id = "google_velvet"
+title = "Google App (Velvet / Search)"
+subtitle = "Replaces AOSP QuickSearchBox"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 140
+download_kb = 68000
+replaces_aosp = ["/product/priv-app/QuickSearchBox"]
+
+[[modules.apps]]
+name = "Velvet"
+package_ids = ["com.google.android.googlequicksearchbox"]
+folder_globs = ["priv-app/Velvet*"]
+required = true
+
+[[modules]]
+id = "safety_hub"
+item_id = "safety_hub"
+title = "Personal Safety (SafetyHub)"
+subtitle = "Replaces AOSP EmergencyInfo"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 22
+download_kb = 12000
+replaces_aosp = ["/product/priv-app/EmergencyInfo", "/system_ext/priv-app/EmergencyInfo"]
+
+[[modules.apps]]
+name = "SafetyHubPrebuilt"
+package_ids = ["com.google.android.apps.safetyhub"]
+folder_globs = ["priv-app/SafetyHubPrebuilt*"]
+required = true

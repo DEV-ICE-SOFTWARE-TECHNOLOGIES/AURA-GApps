@@ -1,0 +1,249 @@
+# 30 · Optional Google Apps (Default Smart-Placement: /data/app except Android Auto)
+
+schema_version = 1
+page_id = "google_apps"
+page_title = "4 · Optional Google Apps (Smart-Placement)"
+page_subtitle = "Automatically offloadable to /data/app when /product space is tight."
+page_kind = "checklist"
+
+[[modules]]
+id = "google_calculator"
+item_id = "google_calculator"
+title = "Google Calculator"
+subtitle = "Replaces ExactCalculator (Smart-Split eligible)"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 8
+download_kb = 4500
+replaces_aosp = ["/product/app/ExactCalculator"]
+
+[[modules.apps]]
+name = "CalculatorGooglePrebuilt"
+package_ids = ["com.google.android.calculator"]
+folder_globs = ["app/CalculatorGooglePrebuilt*"]
+required = true
+
+[[modules]]
+id = "google_calendar"
+item_id = "google_calendar"
+title = "Google Calendar"
+subtitle = "Replaces Calendar / Etar (Smart-Split eligible)"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 34
+download_kb = 19000
+replaces_aosp = ["/product/app/Calendar", "/product/app/Etar"]
+
+[[modules.apps]]
+name = "CalendarGooglePrebuilt"
+package_ids = ["com.google.android.calendar"]
+folder_globs = ["app/CalendarGooglePrebuilt*"]
+required = true
+
+[[modules]]
+id = "google_clock"
+item_id = "google_clock"
+title = "Google Clock"
+subtitle = "Replaces DeskClock (Smart-Split eligible)"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 18
+download_kb = 10500
+replaces_aosp = ["/product/app/DeskClock"]
+
+[[modules.apps]]
+name = "PrebuiltDeskClockGoogle"
+package_ids = ["com.google.android.deskclock"]
+folder_globs = ["app/PrebuiltDeskClockGoogle*"]
+required = true
+
+[[modules]]
+id = "google_gmail"
+item_id = "google_gmail"
+title = "Gmail"
+subtitle = "Replaces AOSP Email (Smart-Split eligible)"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 46
+download_kb = 24000
+replaces_aosp = ["/product/app/Email"]
+
+[[modules.apps]]
+name = "PrebuiltGmail"
+package_ids = ["com.google.android.gm"]
+folder_globs = ["app/PrebuiltGmail*"]
+required = true
+
+[[modules]]
+id = "google_photos"
+item_id = "google_photos"
+title = "Google Photos"
+subtitle = "Replaces Gallery2 (Smart-Split eligible)"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 118
+download_kb = 58000
+replaces_aosp = ["/product/app/Gallery2"]
+
+[[modules.apps]]
+name = "Photos"
+package_ids = ["com.google.android.apps.photos"]
+folder_globs = ["app/Photos*"]
+required = true
+
+[[modules]]
+id = "google_chrome"
+item_id = "google_chrome"
+title = "Google Chrome (Stub)"
+subtitle = "Replaces Browser / Jelly (Smart-Split eligible)"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 30
+download_kb = 16000
+replaces_aosp = ["/product/app/Browser", "/product/app/Jelly"]
+
+[[modules.apps]]
+name = "Chrome-Stub"
+package_ids = ["com.android.chrome"]
+folder_globs = ["app/Chrome*"]
+required = true
+
+[[modules]]
+id = "google_files"
+item_id = "google_files"
+title = "Files by Google"
+subtitle = "Smart-Split eligible"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 28
+download_kb = 15000
+replaces_aosp = []
+
+[[modules.apps]]
+name = "FilesPrebuilt"
+package_ids = ["com.google.android.apps.nbu.files"]
+folder_globs = ["app/FilesPrebuilt*"]
+required = true
+
+[[modules]]
+id = "google_tts"
+item_id = "google_tts"
+title = "Speech Services by Google (TTS)"
+subtitle = "Smart-Split eligible"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = false
+depends = []
+conflicts = []
+size_mb = 32
+download_kb = 17500
+replaces_aosp = []
+
+[[modules.apps]]
+name = "GoogleTTS"
+package_ids = ["com.google.android.tts"]
+folder_globs = ["app/GoogleTTS*"]
+required = true
+
+[[modules]]
+id = "android_auto"
+item_id = "android_auto"
+title = "Android Auto (Stub)"
+subtitle = "Requires privileged system placement"
+badge = "SYS"
+selected = false
+partition = "product"
+install_target = "system"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 12
+download_kb = 6000
+replaces_aosp = []
+
+[[modules.apps]]
+name = "AndroidAutoStubPrebuilt"
+package_ids = ["com.google.android.projection.gearhead"]
+folder_globs = ["priv-app/AndroidAutoStubPrebuilt*"]
+required = true
+
+[[modules]]
+id = "youtube"
+item_id = "youtube"
+title = "YouTube"
+subtitle = "Smart-Split eligible"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 84
+download_kb = 44000
+replaces_aosp = []
+
+[[modules.apps]]
+name = "YouTube"
+package_ids = ["com.google.android.youtube"]
+folder_globs = ["app/YouTube"]
+required = true
+
+[[modules]]
+id = "youtube_music"
+item_id = "youtube_music"
+title = "YouTube Music"
+subtitle = "Smart-Split eligible"
+badge = "APP"
+selected = false
+partition = "product"
+install_target = "data_preferred"
+requires_gms = true
+depends = ["tier_core"]
+conflicts = []
+size_mb = 62
+download_kb = 32000
+replaces_aosp = []
+
+[[modules.apps]]
+name = "YouTubeMusicPrebuilt"
+package_ids = ["com.google.android.apps.youtube.music"]
+folder_globs = ["app/YouTubeMusicPrebuilt*"]
+required = true

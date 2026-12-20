@@ -1,0 +1,38 @@
+# Python & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Ephemeral CI / local build outputs
+dist/
+build/
+work/
+staging/
+chunks/
+out/
+tmp/
+
+# Strict Zero-Blob Hygiene — never track proprietary binaries or keystores
+*.apk
+*.jar
+*.so
+*.ko
+*.odex
+*.vdex
+*.art
+*.img
+*.zip
+*.tar.zst
+*.tar.lz4
+*.jks
+*.keystore
+*.p12
+*.pk8
+*.x509.pem
+
+# OS noise
+.DS_Store
+Thumbs.db

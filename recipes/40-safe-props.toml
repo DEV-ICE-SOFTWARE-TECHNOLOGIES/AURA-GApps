@@ -1,0 +1,16 @@
+# 40 · Curated ROM-Safe Props (Strictly GApps/Gboard/SetupWizard — NO display/modem/vendor props)
+
+schema_version = 1
+item_id = "safe_props"
+title = "Curated ROM-Safe GApps Props"
+subtitle = "Only GApps/Gboard/SetupWizard flags — zero display/modem/vendor props"
+badge = "PROP"
+selected = true
+
+[props]
+"ro.com.google.clientidbase" = "android-google"
+"ro.opa.eligible_device" = "true"
+"ro.com.google.ime.system_lm_dir" = "/product/usr/share/ime/google/d3_lms"
+"ro.error.receiver.system.apps" = "com.google.android.gms"
+"ro.setupwizard.mode" = "optional"
+"ro.setupwizard.require_network" = "optional"

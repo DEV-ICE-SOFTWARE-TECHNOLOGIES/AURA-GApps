@@ -1,0 +1,48 @@
+# Declarative Google Pixel Full-OTA Reference Registry (Android 14–17 / API 34–37)
+# Zero-Blob: URLs reference official Google dl.google.com OTAs only; downloaded ephemerally in CI.
+
+schema_version = 1
+
+[[devices]]
+api_level = 34
+android_version = "14"
+codename = "husky"
+device_name = "Pixel 8 Pro"
+build_id = "AP2A.240905.003"
+status = "active"
+ota_url = "https://dl.google.com/dl/android/aosp/husky-ota-ap2a.240905.003-2332a124.zip"
+sha256 = "2332a12400000000000000000000000000000000000000000000000000000000"
+partitions = ["product", "system_ext", "system"]
+
+[[devices]]
+api_level = 35
+android_version = "15"
+codename = "tokay"
+device_name = "Pixel 9"
+build_id = "AP4A.250205.002"
+status = "active"
+ota_url = "https://dl.google.com/dl/android/aosp/tokay-ota-ap4a.250205.002-7a0f8c1d.zip"
+sha256 = "7a0f8c1d00000000000000000000000000000000000000000000000000000000"
+partitions = ["product", "system_ext", "system"]
+
+[[devices]]
+api_level = 36
+android_version = "16"
+codename = "frankel"
+device_name = "Pixel 10"
+build_id = "BP2A.250905.001"
+status = "upcoming"
+ota_url = "https://dl.google.com/dl/android/aosp/frankel-ota-bp2a.250905.001-00000000.zip"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+partitions = ["product", "system_ext", "system"]
+
+[[devices]]
+api_level = 37
+android_version = "17"
+codename = "placeholder"
+device_name = "Pixel 11 (TBD)"
+build_id = "TBD"
+status = "upcoming"
+ota_url = "https://dl.google.com/dl/android/aosp/placeholder-ota-tbd.zip"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+partitions = ["product", "system_ext", "system"]

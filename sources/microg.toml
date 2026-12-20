@@ -1,0 +1,35 @@
+# Upstream microG FOSS Core Registry & Pinned APK Signing Certificate Fingerprints
+
+schema_version = 1
+
+# Official microG release signing certificate SHA-256 fingerprints (lowercase hex, no colons).
+pinned_cert_sha256 = [
+  "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165",
+]
+
+[[components]]
+id = "gmscore"
+package_id = "com.google.android.gms"
+repo = "microg/GmsCore"
+asset_pattern = "com.google.android.gms-*.apk"
+exclude_patterns = ["*-hw.apk", "*-vtm.apk", "*-ichnaea.apk"]
+target_path = "product/priv-app/GmsCore/GmsCore.apk"
+privileged = true
+
+[[components]]
+id = "gsf_proxy"
+package_id = "com.google.android.gsf"
+repo = "microg/GsfProxy"
+asset_pattern = "GsfProxy.apk"
+exclude_patterns = []
+target_path = "product/priv-app/GsfProxy/GsfProxy.apk"
+privileged = true
+
+[[components]]
+id = "companion"
+package_id = "com.android.vending"
+repo = "microg/GmsCore"
+asset_pattern = "com.android.vending-*.apk"
+exclude_patterns = ["*-hw.apk"]
+target_path = "product/priv-app/FakeStore/FakeStore.apk"
+privileged = true

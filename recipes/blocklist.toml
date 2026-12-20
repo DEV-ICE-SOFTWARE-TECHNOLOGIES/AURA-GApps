@@ -1,0 +1,69 @@
+# Explicit Anti-Bootloop Blocklist — CI fails hard if ANY matched file or package enters staging.
+
+schema_version = 1
+
+path_patterns = [
+  "vendor/*",
+  "*/vendor/*",
+  "odm/*",
+  "*/odm/*",
+  "oat/*",
+  "*/oat/*",
+  "*.odex",
+  "*.vdex",
+  "*.art",
+  "*/lib/arm/*",
+  "*/lib/arm",
+  "*/lib/armeabi/*",
+  "*/lib/armeabi-v7a/*",
+  "*/lib/x86/*",
+  "*SystemUIGoogle*",
+  "*SettingsGoogle*",
+  "*Flipendo*",
+  "*GoogleCamera*",
+  "*PixelCameraServices*",
+  "*HotwordEnrollment*",
+  "*vzw_*",
+  "*CarrierSettings*",
+  "*felica*",
+  "*firmware*",
+  "*WifiOverlay*",
+  "*framework-res__auto_generated_rro_product.apk",
+]
+
+package_patterns = [
+  "com.verizon.*",
+  "com.android.systemui.google*",
+  "com.google.android.settings.future*",
+  "com.google.android.flipendo",
+  "com.google.android.GoogleCamera*",
+  "com.google.android.apps.camera.services",
+  "com.android.hotwordenrollment.*",
+  "com.google.android.carrier*",
+  "com.felicanetworks.*",
+]
+
+# Native DT_NEEDED library patterns forbidden inside arm64 .so files (device-specific vendor deps).
+forbidden_dt_needed = [
+  "libgoogle_pixel*",
+  "libedgetpu*",
+  "libvendor*",
+  "libqti*",
+  "libgralloc*",
+  "libmapper*",
+]
+
+# Standard AOSP <uses-library> entries always present on Android 14–17.
+aosp_standard_libraries = [
+  "org.apache.http.legacy",
+  "androidx.window.extensions",
+  "androidx.window.sidecar",
+  "android.test.base",
+  "android.test.mock",
+  "android.test.runner",
+  "android.ext.shared",
+  "android.ext.adservices",
+  "com.android.location.provider",
+  "com.android.media.remotedisplay",
+  "javax.obex",
+]
