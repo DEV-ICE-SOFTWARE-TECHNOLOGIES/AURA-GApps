@@ -653,6 +653,105 @@ class TestAuraGAppsPipeline(unittest.TestCase):
             self.assertTrue(sentinel.exists())
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "host-data")
 
+    def test_detect_image_filesystem_and_ext4_dispatch(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Sparse image (magic at 0x000)
+            sparse_img = root / "sparse.img"
+            buf = bytearray(2048)
+            buf[0:4] = b"\x3a\xff\x26\xed"
+            sparse_img.write_bytes(bytes(buf))
+            self.assertEqual(fetch_pixel_range.detect_image_filesystem(sparse_img), "sparse")
+
+            # 2. EROFS image (magic at 0x400)
+            erofs_img = root / "erofs.img"
+            buf = bytearray(2048)
+            buf[0x400:0x404] = b"\xe2\xe1\xf5\xe0"
+            erofs_img.write_bytes(bytes(buf))
+            self.assertEqual(fetch_pixel_range.detect_image_filesystem(erofs_img), "erofs")
+
+            # 3. EXT4 image (magic at 0x438)
+            ext4_img = root / "ext4.img"
+            buf = bytearray(2048)
+            buf[0x438:0x43A] = b"\x53\xef"
+            ext4_img.write_bytes(bytes(buf))
+            self.assertEqual(fetch_pixel_range.detect_image_filesystem(ext4_img), "ext4")
+
+            # 4. Unknown image -> "unknown" + diagnostic RuntimeError
+            unk_img = root / "unknown.img"
+            unk_img.write_bytes(b"\x00" * 2048)
+            self.assertEqual(fetch_pixel_range.detect_image_filesystem(unk_img), "unknown")
+            diag = fetch_pixel_range.describe_image_header(unk_img)
+            self.assertIn("size=2048 bytes", diag)
+            self.assertIn("@0x000=00000000", diag)
+            self.assertIn("@0x400=00000000", diag)
+            self.assertIn("@0x438=0000", diag)
+            with self.assertRaises(RuntimeError) as ctx:
+                fetch_pixel_range.default_image_extractor("system", unk_img, root / "out_unk")
+            self.assertIn("@0x438=0000", str(ctx.exception))
+
+            # 5. EXT4 dispatch via debugfs
+            out_ext4 = root / "out_ext4"
+            calls: list[list[str]] = []
+
+            def fake_run_debugfs(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if cmd[0] == "debugfs":
+                    (out_ext4 / "system" / "etc" / "permissions").mkdir(parents=True, exist_ok=True)
+                    (out_ext4 / "system" / "etc" / "permissions" / "ok.xml").write_text("<permissions/>", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "debugfs" else None), mock.patch(
+                "subprocess.run", side_effect=fake_run_debugfs
+            ):
+                fetch_pixel_range.default_image_extractor("system", ext4_img, out_ext4)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "debugfs")
+            self.assertIn("rdump / ", calls[0][2])
+            self.assertTrue((out_ext4 / "system" / "etc" / "permissions" / "ok.xml").exists())
+
+            # 6. EXT4 fallback to 7z when debugfs leaves destination empty
+            out_7z = root / "out_7z"
+            fb_calls: list[list[str]] = []
+
+            def fake_run_7z_fallback(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                fb_calls.append(cmd)
+                if cmd[0] == "7z":
+                    (out_7z / "etc" / "sysconfig").mkdir(parents=True, exist_ok=True)
+                    (out_7z / "etc" / "sysconfig" / "google.xml").write_text("<config/>", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch(
+                "shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("debugfs", "7z") else None
+            ), mock.patch("subprocess.run", side_effect=fake_run_7z_fallback):
+                fetch_pixel_range.default_image_extractor("system", ext4_img, out_7z)
+            self.assertEqual([c[0] for c in fb_calls], ["debugfs", "7z"])
+            self.assertTrue((out_7z / "etc" / "sysconfig" / "google.xml").exists())
+
+            # 7. Sparse -> simg2img -> ext4 -> debugfs, and temp .raw removed
+            out_sparse = root / "out_sparse"
+            sp_calls: list[list[str]] = []
+
+            def fake_run_sparse(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                sp_calls.append(cmd)
+                if cmd[0] == "simg2img":
+                    Path(cmd[2]).write_bytes(ext4_img.read_bytes())
+                elif cmd[0] == "debugfs":
+                    (out_sparse / "etc" / "permissions").mkdir(parents=True, exist_ok=True)
+                    (out_sparse / "etc" / "permissions" / "sp.xml").write_text("<permissions/>", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch(
+                "shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("simg2img", "debugfs") else None
+            ), mock.patch("subprocess.run", side_effect=fake_run_sparse):
+                fetch_pixel_range.default_image_extractor("system", sparse_img, out_sparse)
+            self.assertEqual([c[0] for c in sp_calls], ["simg2img", "debugfs"])
+            self.assertFalse(sparse_img.with_name(f"{sparse_img.name}.raw").exists())
+            self.assertTrue((out_sparse / "etc" / "permissions" / "sp.xml").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

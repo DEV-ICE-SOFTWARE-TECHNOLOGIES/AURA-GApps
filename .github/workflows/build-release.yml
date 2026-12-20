@@ -42,7 +42,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             zstd erofs-utils e2fsprogs binutils aapt apksigner curl jq
-          sudo apt-get install -y --no-install-recommends aapt2 || true
+          sudo apt-get install -y --no-install-recommends aapt2 p7zip-full android-sdk-libsparse-utils || true
           python3 -m pip install --upgrade pip cryptography zstandard
 
       - name: Fetch latest AURA CLI & installer-lite runtime

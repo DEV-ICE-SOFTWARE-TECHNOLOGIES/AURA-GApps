@@ -625,31 +625,114 @@ def _dir_size_bytes(root: Path) -> int:
     return total
 
 
+SPARSE_MAGIC = b"\x3a\xff\x26\xed"  # Android sparse image at 0x000
+EROFS_MAGIC = b"\xe2\xe1\xf5\xe0"   # EROFS superblock magic at 0x400
+EXT4_MAGIC = b"\x53\xef"            # EXT2/3/4 superblock magic at 0x438
+
+
+def _read_magic_slices(img_path: Path) -> tuple[int, bytes, bytes, bytes]:
+    size = img_path.stat().st_size
+    with img_path.open("rb") as fh:
+        b0 = fh.read(4)
+        b400 = b""
+        b438 = b""
+        if size >= 0x404:
+            fh.seek(0x400)
+            b400 = fh.read(4)
+        if size >= 0x43A:
+            fh.seek(0x438)
+            b438 = fh.read(2)
+    return size, b0, b400, b438
+
+
+def describe_image_header(img_path: Path) -> str:
+    """Return a compact diagnostic string with image size and header magic bytes."""
+    size, b0, b400, b438 = _read_magic_slices(img_path)
+    return (
+        f"size={size} bytes, "
+        f"@0x000={b0.hex() or 'eof'}, "
+        f"@0x400={b400.hex() or 'eof'}, "
+        f"@0x438={b438.hex() or 'eof'}"
+    )
+
+
+def detect_image_filesystem(img_path: Path) -> str:
+    """Detect filesystem / container type of a partition image from magic bytes."""
+    _size, b0, b400, b438 = _read_magic_slices(img_path)
+    if b0 == SPARSE_MAGIC:
+        return "sparse"
+    if b400 == EROFS_MAGIC:
+        return "erofs"
+    if b438 == EXT4_MAGIC:
+        return "ext4"
+    return "unknown"
+
+
+def _has_extracted_entries(extract_dir: Path) -> bool:
+    if not extract_dir.exists() or extract_dir.is_symlink():
+        return False
+    for _dirpath, dirnames, filenames in os.walk(extract_dir, topdown=True, followlinks=False):
+        if filenames or dirnames:
+            return True
+    return False
+
+
 def default_image_extractor(partition_name: str, img_path: Path, extract_dir: Path) -> None:
-    """Extract allowlisted partition contents using fsck.erofs (preferred) or debugfs."""
+    """Detect image filesystem (EROFS / EXT4 / Android sparse) and extract rootlessly."""
     extract_dir.mkdir(parents=True, exist_ok=True)
-    if shutil.which("fsck.erofs"):
-        cmd = ["fsck.erofs", f"--extract={extract_dir}", str(img_path)]
-        subprocess.run(cmd, check=True)
+    fs_type = detect_image_filesystem(img_path)
+
+    if fs_type == "erofs":
+        if not shutil.which("fsck.erofs"):
+            raise RuntimeError(
+                f"EROFS image detected for '{partition_name}', but 'fsck.erofs' is not installed"
+            )
+        subprocess.run(["fsck.erofs", f"--extract={extract_dir}", str(img_path)], check=True)
         return
-    if shutil.which("debugfs"):
-        target = "/"
-        if partition_name == "system":
-            # Only permissions & sysconfig are required from /system
-            for sub in ("/system/etc/permissions", "/system/etc/sysconfig"):
-                dst = extract_dir / sub.lstrip("/")
-                dst.mkdir(parents=True, exist_ok=True)
-                subprocess.run(
-                    ["debugfs", "-R", f"rdump {sub} {dst.parent}", str(img_path)],
-                    check=False,
-                )
-            return
-        subprocess.run(
-            ["debugfs", "-R", f"rdump {target} {extract_dir}", str(img_path)],
-            check=True,
+
+    if fs_type == "ext4":
+        if shutil.which("debugfs"):
+            subprocess.run(
+                ["debugfs", "-R", f"rdump / {extract_dir}", str(img_path)],
+                check=False,
+            )
+            if _has_extracted_entries(extract_dir):
+                return
+        if shutil.which("7z"):
+            subprocess.run(
+                ["7z", "x", "-y", f"-o{extract_dir}", str(img_path)],
+                check=True,
+            )
+            if _has_extracted_entries(extract_dir):
+                return
+        raise RuntimeError(
+            f"Failed to extract EXT4 partition '{partition_name}' from {img_path}: "
+            "debugfs/7z unavailable or extracted directory remained empty"
         )
+
+    if fs_type == "sparse":
+        if not shutil.which("simg2img"):
+            raise RuntimeError(
+                f"Android sparse image detected for '{partition_name}', but 'simg2img' is not installed"
+            )
+        raw_img = img_path.with_name(f"{img_path.name}.raw")
+        try:
+            subprocess.run(["simg2img", str(img_path), str(raw_img)], check=True)
+            inner_fs = detect_image_filesystem(raw_img)
+            if inner_fs == "sparse":
+                raise RuntimeError(
+                    f"Converted sparse image '{raw_img}' is still sparse ({describe_image_header(raw_img)})"
+                )
+            default_image_extractor(partition_name, raw_img, extract_dir)
+        finally:
+            if raw_img.exists():
+                raw_img.unlink()
         return
-    raise RuntimeError("Neither fsck.erofs nor debugfs is installed to unpack partition images")
+
+    raise RuntimeError(
+        f"Unrecognized filesystem for partition '{partition_name}' ({img_path}): "
+        f"{describe_image_header(img_path)}"
+    )
 
 
 def _prune_system_partition(system_dir: Path) -> None:
