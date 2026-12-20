@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       api_levels:
-        description: 'JSON array of Android API levels to build (e.g. [35] or [35,36])'
+        description: 'JSON array of Android API levels to build (e.g. [35,36,37] or [34,35,36,37])'
         required: false
-        default: '[35]'
+        default: '[35,36,37]'
       dry_run:
         description: 'Build & validate without publishing a GitHub Release'
         required: false
@@ -25,10 +25,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api_level: ${{ fromJSON(github.event.inputs.api_levels || '[35]') }}
+        api_level: ${{ fromJSON(github.event.inputs.api_levels || '[35,36,37]') }}
     env:
       AURA_REPO: DEV-ICE-SOFTWARE-TECHNOLOGIES/AURA
-      MAX_PEAK_MB: 2500
+      MAX_PEAK_MB: 6500
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +42,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             zstd erofs-utils e2fsprogs binutils aapt apksigner curl jq
+          sudo apt-get install -y --no-install-recommends aapt2 || true
           python3 -m pip install --upgrade pip cryptography zstandard
 
       - name: Fetch latest AURA CLI & installer-lite runtime
@@ -97,7 +98,7 @@ jobs:
             --work-dir work/images \
             --max-peak-mb "${MAX_PEAK_MB}" \
             --report-json work/fetch-report.json
-          jq -r '"Peak disk usage: \(.peak_disk_mb) MB (limit: 2500 MB)"' work/fetch-report.json
+          jq -r '"Peak disk usage: \(.peak_disk_mb) MB (limit: \(env.MAX_PEAK_MB // "6500") MB)"' work/fetch-report.json
 
       - name: Extract & slice Google/Pixel modules
         if: steps.dev.outputs.status == 'active'
@@ -142,7 +143,17 @@ jobs:
           BASE_URL="https://github.com/${{ github.repository }}/releases/download/${REL_TAG}"
           echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
-          python3 scripts/build_chunks.py \
+          KEY_HEX="${AURA_GAPPS_SIGNING_KEY:-}"
+          if [ -z "$KEY_HEX" ]; then
+            if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+              KEY_HEX=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+              echo "::warning::AURA_GAPPS_SIGNING_KEY not set; using ephemeral key for dry_run."
+            else
+              echo "::error::AURA_GAPPS_SIGNING_KEY secret is required for release builds."
+              exit 1
+            fi
+          fi
+          AURA_GAPPS_SIGNING_KEY="$KEY_HEX" python3 scripts/build_chunks.py \
             --staging-dir work/staging \
             --out-dir dist \
             --api-level "${{ matrix.api_level }}" \

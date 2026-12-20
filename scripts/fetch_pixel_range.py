@@ -529,7 +529,7 @@ def fetch_and_extract_partitions(
     work_dir: Path,
     partitions: Iterable[str] = ALLOWED_PARTITIONS,
     extractor: Callable[[str, Path, Path], None] | None = None,
-    max_peak_mb: float = 2500.0,
+    max_peak_mb: float = 6500.0,
 ) -> dict[str, object]:
     """Run sequential extract-and-burn extraction over allowed partitions."""
     req_parts = list(partitions)
@@ -610,7 +610,7 @@ def main() -> int:
         default=list(ALLOWED_PARTITIONS),
         help="Partitions to stream (subset of product system_ext system)",
     )
-    ap.add_argument("--max-peak-mb", type=float, default=2500.0)
+    ap.add_argument("--max-peak-mb", type=float, default=6500.0)
     ap.add_argument("--report-json", type=Path, default=None)
     args = ap.parse_args()
 

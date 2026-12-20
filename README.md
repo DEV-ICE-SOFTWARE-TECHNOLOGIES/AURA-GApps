@@ -14,12 +14,12 @@ This repository contains **zero** proprietary binaries (`.apk`, `.jar`, `.so`, `
 
 ## API Matrix
 
-| API | Android | Reference Pixel | Status |
-|-----|---------|-----------------|--------|
-| 34  | 14      | `husky`         | active |
-| 35  | 15      | `tokay`         | active |
-| 36  | 16      | `frankel`       | upcoming |
-| 37  | 17      | `placeholder`   | upcoming |
+| API | Android | Reference Pixel Flagship | Codename | Build ID | Status |
+|-----|---------|--------------------------|----------|----------|--------|
+| 34  | 14      | Pixel 8 Pro              | `husky`  | `AP2A.240905.003` | active |
+| 35  | 15      | Pixel 9 Pro XL           | `komodo` | `BP1A.250505.005` | active |
+| 36  | 16      | Pixel 10 Pro XL          | `mustang`| `CP1A.260505.005` | active |
+| 37  | 17      | Pixel 11 Pro XL          | `kodiak` | `CP4A.261205.008.B2` | active |
 
 ## Structure
 

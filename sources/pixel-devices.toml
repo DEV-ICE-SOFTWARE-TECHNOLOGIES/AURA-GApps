@@ -1,5 +1,6 @@
 # Declarative Google Pixel Full-OTA Reference Registry (Android 14–17 / API 34–37)
-# Zero-Blob: URLs reference official Google dl.google.com OTAs only; downloaded ephemerally in CI.
+# Zero-Blob: URLs reference official Google dl.google.com global (non-carrier) Full OTAs only.
+# Source: https://developers.google.com/android/ota
 
 schema_version = 1
 
@@ -10,39 +11,39 @@ codename = "husky"
 device_name = "Pixel 8 Pro"
 build_id = "AP2A.240905.003"
 status = "active"
-ota_url = "https://dl.google.com/dl/android/aosp/husky-ota-ap2a.240905.003-2332a124.zip"
-sha256 = "2332a12400000000000000000000000000000000000000000000000000000000"
+ota_url = "https://dl.google.com/dl/android/aosp/husky-ota-ap2a.240905.003-b20862e1.zip"
+sha256 = "b20862e1a8eb63fccca0219ee8651cf8e3542d9c5f3aa7161f93e3c7f4c201a1"
 partitions = ["product", "system_ext", "system"]
 
 [[devices]]
 api_level = 35
 android_version = "15"
-codename = "tokay"
-device_name = "Pixel 9"
-build_id = "AP4A.250205.002"
+codename = "komodo"
+device_name = "Pixel 9 Pro XL"
+build_id = "BP1A.250505.005"
 status = "active"
-ota_url = "https://dl.google.com/dl/android/aosp/tokay-ota-ap4a.250205.002-7a0f8c1d.zip"
-sha256 = "7a0f8c1d00000000000000000000000000000000000000000000000000000000"
+ota_url = "https://dl.google.com/dl/android/aosp/komodo-ota-bp1a.250505.005-8997fae7.zip"
+sha256 = "8997fae7ef176ff6cd7ee35bf1c6435fb3ec30ce2b69b28e572f283e7443e266"
 partitions = ["product", "system_ext", "system"]
 
 [[devices]]
 api_level = 36
 android_version = "16"
-codename = "frankel"
-device_name = "Pixel 10"
-build_id = "BP2A.250905.001"
-status = "upcoming"
-ota_url = "https://dl.google.com/dl/android/aosp/frankel-ota-bp2a.250905.001-00000000.zip"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+codename = "mustang"
+device_name = "Pixel 10 Pro XL"
+build_id = "CP1A.260505.005"
+status = "active"
+ota_url = "https://dl.google.com/dl/android/aosp/mustang-ota-cp1a.260505.005-7b16ab03.zip"
+sha256 = "7b16ab0356910934e5e3242df327a19492827633cad925a1f27d215501b3a917"
 partitions = ["product", "system_ext", "system"]
 
 [[devices]]
 api_level = 37
 android_version = "17"
-codename = "placeholder"
-device_name = "Pixel 11 (TBD)"
-build_id = "TBD"
-status = "upcoming"
-ota_url = "https://dl.google.com/dl/android/aosp/placeholder-ota-tbd.zip"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+codename = "kodiak"
+device_name = "Pixel 11 Pro XL"
+build_id = "CP4A.261205.008.B2"
+status = "active"
+ota_url = "https://dl.google.com/dl/android/aosp/kodiak-ota-cp4a.261205.008.b2-4324ca0e.zip"
+sha256 = "4324ca0e20fd001e961e5addb57073422fa4107bab25fffee9bc70a7f475e774"
 partitions = ["product", "system_ext", "system"]
