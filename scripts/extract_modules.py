@@ -134,6 +134,8 @@ def _copy_app_dir_clean(src_dir: Path, dst_dir: Path, strip_stats: dict[str, int
     """Copy an APK directory while stripping oat/ and 32-bit lib/ subdirectories."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     for item in src_dir.rglob("*"):
+        if item.is_symlink():
+            continue
         rel = item.relative_to(src_dir)
         parts = rel.parts
         if "oat" in parts:

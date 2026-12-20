@@ -17,7 +17,9 @@ import bz2
 import hashlib
 import json
 import lzma
+import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -465,14 +467,87 @@ def reconstruct_partition_image(
     return plan.size, actual_sha
 
 
+def _chmod_owner_safe(path: str | Path, mode: int) -> None:
+    """Apply chmod to a non-symlink path, ignoring platforms/files that disallow it."""
+    p_str = os.fspath(path)
+    if os.path.islink(p_str):
+        return
+    try:
+        os.chmod(p_str, mode)
+    except OSError:
+        pass
+
+
+def _ensure_owner_rw_tree(root: Path) -> None:
+    """Normalize owner rwx permissions on extracted non-symlink directories.
+
+    EROFS images frequently contain directories with mode 0000/0555 (e.g. `data`,
+    `mnt`, `metadata`). Normalizing them avoids PermissionError during pruning
+    and runner cleanup without ever following symlinks.
+    """
+    if not root.exists() or root.is_symlink():
+        return
+    _chmod_owner_safe(root, 0o700)
+    for dirpath, dirnames, _filenames in os.walk(root, topdown=True, followlinks=False):
+        keep_dirs: list[str] = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if os.path.islink(full):
+                continue
+            try:
+                cur_mode = os.lstat(full).st_mode
+                if (cur_mode & 0o700) != 0o700:
+                    os.chmod(full, stat.S_IMODE(cur_mode) | 0o700)
+            except OSError:
+                pass
+            keep_dirs.append(d)
+        dirnames[:] = keep_dirs
+
+
+def safe_rmtree(path: Path) -> None:
+    """Remove a directory tree (or symlink) safely despite restrictive EROFS modes."""
+    p_str = os.fspath(path)
+    if os.path.islink(p_str):
+        os.unlink(p_str)
+        return
+    if not os.path.lexists(p_str):
+        return
+
+    def _handle_exc(func: Callable[[str], object], failed_path: str, _exc: BaseException) -> None:
+        parent = os.path.dirname(failed_path)
+        if parent and not os.path.islink(parent):
+            _chmod_owner_safe(parent, 0o700)
+        if not os.path.islink(failed_path):
+            try:
+                st = os.lstat(failed_path)
+                target_mode = 0o700 if stat.S_ISDIR(st.st_mode) else 0o600
+                os.chmod(failed_path, stat.S_IMODE(st.st_mode) | target_mode)
+            except OSError:
+                pass
+        func(failed_path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_handle_exc)
+    else:
+        def _handle_err(func: Callable[[str], object], failed_path: str, exc_info: object) -> None:
+            exc = exc_info[1] if isinstance(exc_info, tuple) else OSError()
+            _handle_exc(func, failed_path, exc)
+
+        shutil.rmtree(path, onerror=_handle_err)
+
+
 def _dir_size_bytes(root: Path) -> int:
     total = 0
-    if not root.exists():
+    if not root.exists() or root.is_symlink():
         return 0
-    for p in root.rglob("*"):
-        if p.is_file():
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            fp = os.path.join(dirpath, name)
+            if os.path.islink(fp):
+                continue
             try:
-                total += p.stat().st_size
+                total += os.lstat(fp).st_size
             except OSError:
                 pass
     return total
@@ -506,21 +581,85 @@ def default_image_extractor(partition_name: str, img_path: Path, extract_dir: Pa
 
 
 def _prune_system_partition(system_dir: Path) -> None:
-    """Keep only etc/permissions and etc/sysconfig from system partition."""
+    """Keep only etc/permissions and etc/sysconfig from system partition.
+
+    Never follows symlinks (e.g. Android's `d -> /sys/kernel/debug`) and normalizes
+    restrictive EROFS directory modes (0000/0555) so pruning never raises PermissionError.
+    """
     keep_prefixes = (
         "etc/permissions",
         "etc/sysconfig",
         "system/etc/permissions",
         "system/etc/sysconfig",
     )
+    if system_dir.is_symlink():
+        system_dir.unlink()
+        return
     if not system_dir.exists():
         return
-    for p in sorted(system_dir.rglob("*"), reverse=True):
-        rel = p.relative_to(system_dir).as_posix()
-        if p.is_file() and not any(rel == k or rel.startswith(k + "/") for k in keep_prefixes):
-            p.unlink()
-        elif p.is_dir() and not any(p.iterdir()):
-            p.rmdir()
+
+    def _is_kept(rel: str) -> bool:
+        return any(rel == k or rel.startswith(k + "/") for k in keep_prefixes)
+
+    def _is_ancestor_of_kept(rel: str) -> bool:
+        return any(k.startswith(rel + "/") for k in keep_prefixes)
+
+    _chmod_owner_safe(system_dir, 0o700)
+
+    # Top-down pass: unlink symlinks immediately without resolving them, and rmtree pruned subtrees
+    for dirpath, dirnames, filenames in os.walk(system_dir, topdown=True, followlinks=False):
+        _chmod_owner_safe(dirpath, 0o700)
+        rel_dir = Path(dirpath).relative_to(system_dir).as_posix()
+        base_rel = "" if rel_dir == "." else rel_dir
+
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = f"{base_rel}/{name}" if base_rel else name
+            if os.path.islink(full):
+                if not _is_kept(rel):
+                    os.unlink(full)
+                continue
+            if not _is_kept(rel):
+                try:
+                    os.unlink(full)
+                except PermissionError:
+                    _chmod_owner_safe(dirpath, 0o700)
+                    _chmod_owner_safe(full, 0o600)
+                    os.unlink(full)
+
+        next_dirs: list[str] = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            rel = f"{base_rel}/{d}" if base_rel else d
+            if os.path.islink(full):
+                # CRITICAL: check symlink BEFORE treating as dir — never follow into host OS
+                if not _is_kept(rel):
+                    os.unlink(full)
+                continue
+            if _is_kept(rel):
+                _chmod_owner_safe(full, 0o700)
+                next_dirs.append(d)
+            elif _is_ancestor_of_kept(rel):
+                _chmod_owner_safe(full, 0o700)
+                next_dirs.append(d)
+            else:
+                safe_rmtree(Path(full))
+        dirnames[:] = next_dirs
+
+    # Bottom-up cleanup of empty ancestor directories outside keep_prefixes
+    for dirpath, dirnames, filenames in os.walk(system_dir, topdown=False, followlinks=False):
+        if Path(dirpath) == system_dir:
+            continue
+        if os.path.islink(dirpath):
+            continue
+        rel = Path(dirpath).relative_to(system_dir).as_posix()
+        if _is_kept(rel):
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+        except OSError:
+            pass
 
 
 def fetch_and_extract_partitions(
@@ -559,6 +698,7 @@ def fetch_and_extract_partitions(
                 peak_bytes = max(peak_bytes, _dir_size_bytes(work_dir) + _dir_size_bytes(out_dir))
                 part_out = out_dir / part
                 extract_fn(part, img_path, part_out)
+                _ensure_owner_rw_tree(part_out)
                 if part == "system":
                     _prune_system_partition(part_out)
                 results[part] = {

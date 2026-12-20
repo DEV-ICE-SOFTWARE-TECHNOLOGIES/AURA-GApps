@@ -536,6 +536,101 @@ class TestAuraGAppsPipeline(unittest.TestCase):
                 p_on = subprocess.run([str(AURA_EXE), "inspect", str(online_zip)], capture_output=True, text=True)
                 self.assertEqual(p_on.returncode, 0, f"aura inspect online failed: {p_on.stdout}\n{p_on.stderr}")
 
+    def test_prune_system_partition_symlinks_and_restrictive_modes(self) -> None:
+        import os
+        import stat
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside_secret"
+            outside.mkdir()
+            sentinel = outside / "do_not_touch.txt"
+            sentinel.write_text("host-data", encoding="utf-8")
+
+            sys_dir = root / "system"
+            keep_perm = sys_dir / "system" / "etc" / "permissions" / "privapp-permissions-google.xml"
+            keep_sys = sys_dir / "system" / "etc" / "sysconfig" / "google.xml"
+            keep_perm.parent.mkdir(parents=True)
+            keep_sys.parent.mkdir(parents=True)
+            keep_perm.write_text("<permissions/>", encoding="utf-8")
+            keep_sys.write_text("<config/>", encoding="utf-8")
+
+            # Restrictive EROFS-style directories (mnt 0555, data 0000 on POSIX)
+            mnt_dir = sys_dir / "mnt"
+            mnt_file = mnt_dir / "dummy.txt"
+            mnt_dir.mkdir()
+            mnt_file.write_text("mnt", encoding="utf-8")
+            data_dir = sys_dir / "data"
+            data_file = data_dir / "secret.txt"
+            data_dir.mkdir()
+            data_file.write_text("data", encoding="utf-8")
+
+            # Empty unused ancestor that should be pruned away
+            empty_dir = sys_dir / "system" / "app"
+            empty_dir.mkdir(parents=True)
+
+            symlink_path = sys_dir / "d"
+            created_real_symlink = False
+            try:
+                os.symlink(outside.resolve(), symlink_path, target_is_directory=True)
+                created_real_symlink = True
+            except OSError:
+                # Non-Developer-Mode Windows: create a dir placeholder and simulate symlink semantics
+                symlink_path.mkdir()
+
+            if os.name == "posix":
+                os.chmod(mnt_file, 0o444)
+                os.chmod(mnt_dir, 0o555)
+                os.chmod(data_file, 0o000)
+                os.chmod(data_dir, 0o000)
+                os.chmod(outside, 0o000)
+            else:
+                os.chmod(mnt_file, stat.S_IREAD)
+                os.chmod(mnt_dir, stat.S_IREAD)
+                os.chmod(data_file, stat.S_IREAD)
+                os.chmod(data_dir, stat.S_IREAD)
+
+            try:
+                if created_real_symlink:
+                    fetch_pixel_range._prune_system_partition(sys_dir)
+                else:
+                    real_islink = os.path.islink
+                    real_unlink = os.unlink
+                    unlinked: list[str] = []
+
+                    def fake_islink(p: str | os.PathLike[str]) -> bool:
+                        if os.fspath(p) == os.fspath(symlink_path):
+                            return True
+                        return real_islink(p)
+
+                    def fake_unlink(p: str | os.PathLike[str]) -> None:
+                        if os.fspath(p) == os.fspath(symlink_path):
+                            unlinked.append(os.fspath(p))
+                            os.rmdir(p)
+                            return
+                        real_unlink(p)
+
+                    with mock.patch("os.path.islink", side_effect=fake_islink), mock.patch(
+                        "os.unlink", side_effect=fake_unlink
+                    ):
+                        fetch_pixel_range._prune_system_partition(sys_dir)
+                    self.assertIn(os.fspath(symlink_path), unlinked)
+            finally:
+                if os.name == "posix":
+                    os.chmod(outside, 0o700)
+
+            self.assertTrue(keep_perm.exists())
+            self.assertTrue(keep_sys.exists())
+            self.assertFalse(symlink_path.exists())
+            self.assertFalse(mnt_dir.exists())
+            self.assertFalse(data_dir.exists())
+            self.assertFalse(empty_dir.exists())
+            # External target directory must remain completely untouched
+            self.assertTrue(outside.exists())
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "host-data")
+
 
 if __name__ == "__main__":
     unittest.main()
