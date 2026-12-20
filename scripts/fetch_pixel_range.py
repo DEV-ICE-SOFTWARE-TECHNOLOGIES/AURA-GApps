@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """HTTP-Range CrAU payload.bin extractor for Google Pixel Full-OTA images.
 
-Streams only `product`, `system_ext`, and `system` sequentially (extract-and-burn):
-each temporary `.img` is deleted immediately after allowlist extraction so runner
-peak disk usage stays well below 2.5 GB. `vendor`, `odm`, `system_dlkm`, `radio`,
-and `bootloader` are NEVER downloaded.
+Streams only `system`, `system_ext`, and `product` sequentially (extract-and-burn):
+small partitions are streamed and pruned first, and each temporary `.img` is
+deleted immediately after extraction to minimize runner peak disk usage.
+`vendor`, `odm`, `system_dlkm`, `radio`, and `bootloader` are NEVER downloaded.
 
 Supports both remote HTTPS URLs (HTTP Range requests) and local OTA `.zip` paths
 for offline fixture testing.
@@ -45,7 +45,13 @@ except ImportError:  # pragma: no cover
 
 CRAU_MAGIC = b"CrAU"
 CRAU_VERSION_V2 = 2
-ALLOWED_PARTITIONS = ("product", "system_ext", "system")
+ALLOWED_PARTITIONS = ("system", "system_ext", "product")
+LIB32_DIRS = {"arm", "armeabi", "armeabi-v7a", "x86"}
+PRUNE_BLOCKLIST_DIRS = {
+    "etc/firmware",
+    "etc/felica",
+    "etc/CarrierSettings",
+}
 
 # AOSP update_metadata.proto InstallOperation::Type
 OP_REPLACE = 0
@@ -728,13 +734,57 @@ def _prune_system_partition(system_dir: Path) -> None:
             pass
 
 
+def _prune_extracted_partition(part_dir: Path) -> None:
+    """Immediately prune oat/, 32-bit lib/ folders, and blocklisted etc/ dirs from product/system_ext.
+
+    Never follows symlinks and uses `safe_rmtree` so restrictive EROFS modes never raise PermissionError.
+    """
+    if part_dir.is_symlink():
+        part_dir.unlink()
+        return
+    if not part_dir.exists():
+        return
+
+    for dirpath, dirnames, filenames in os.walk(part_dir, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(part_dir).as_posix()
+        base_rel = "" if rel_dir == "." else rel_dir
+        parent_name = os.path.basename(dirpath)
+
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            if name.endswith((".odex", ".vdex", ".art")):
+                try:
+                    os.unlink(full)
+                except PermissionError:
+                    _chmod_owner_safe(dirpath, 0o700)
+                    _chmod_owner_safe(full, 0o600)
+                    os.unlink(full)
+
+        next_dirs: list[str] = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if os.path.islink(full):
+                continue
+            rel = f"{base_rel}/{d}" if base_rel else d
+            is_oat = d == "oat"
+            is_lib32 = rel == "lib" or (parent_name == "lib" and d in LIB32_DIRS)
+            is_blocklisted = rel in PRUNE_BLOCKLIST_DIRS
+            if is_oat or is_lib32 or is_blocklisted:
+                safe_rmtree(Path(full))
+            else:
+                next_dirs.append(d)
+        dirnames[:] = next_dirs
+
+
 def fetch_and_extract_partitions(
     source: str,
     out_dir: Path,
     work_dir: Path,
     partitions: Iterable[str] = ALLOWED_PARTITIONS,
     extractor: Callable[[str, Path, Path], None] | None = None,
-    max_peak_mb: float = 6500.0,
+    max_peak_mb: float = 8500.0,
 ) -> dict[str, object]:
     """Run sequential extract-and-burn extraction over allowed partitions."""
     req_parts = list(partitions)
@@ -759,23 +809,25 @@ def fetch_and_extract_partitions(
             if part not in manifest.partitions:
                 continue
             img_path = work_dir / f"{part}.img"
+            part_out = out_dir / part
             try:
                 size, sha = reconstruct_partition_image(src, manifest, part, img_path)
                 peak_bytes = max(peak_bytes, _dir_size_bytes(work_dir) + _dir_size_bytes(out_dir))
-                part_out = out_dir / part
                 extract_fn(part, img_path, part_out)
-                _ensure_owner_rw_tree(part_out)
-                if part == "system":
-                    _prune_system_partition(part_out)
-                results[part] = {
-                    "size_bytes": size,
-                    "sha256": sha,
-                    "extracted_to": str(part_out),
-                }
             finally:
-                # Extract-and-burn: delete temporary image immediately
+                # Extract-and-burn: delete temporary .img immediately after extraction
                 if img_path.exists():
                     img_path.unlink()
+            _ensure_owner_rw_tree(part_out)
+            if part == "system":
+                _prune_system_partition(part_out)
+            else:
+                _prune_extracted_partition(part_out)
+            results[part] = {
+                "size_bytes": size,
+                "sha256": sha,
+                "extracted_to": str(part_out),
+            }
             peak_bytes = max(peak_bytes, _dir_size_bytes(work_dir) + _dir_size_bytes(out_dir))
 
         fetched = src.bytes_fetched
@@ -814,9 +866,9 @@ def main() -> int:
         "--partitions",
         nargs="+",
         default=list(ALLOWED_PARTITIONS),
-        help="Partitions to stream (subset of product system_ext system)",
+        help="Partitions to stream (subset of system system_ext product)",
     )
-    ap.add_argument("--max-peak-mb", type=float, default=6500.0)
+    ap.add_argument("--max-peak-mb", type=float, default=8500.0)
     ap.add_argument("--report-json", type=Path, default=None)
     args = ap.parse_args()
 

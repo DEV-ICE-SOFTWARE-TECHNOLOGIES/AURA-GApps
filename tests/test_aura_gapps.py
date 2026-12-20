@@ -271,6 +271,19 @@ class TestAuraGAppsPipeline(unittest.TestCase):
                     (dst / "etc" / "permissions" / "keep.xml").write_text("<permissions/>", encoding="utf-8")
                     (dst / "app").mkdir(parents=True, exist_ok=True)
                     (dst / "app" / "drop.txt").write_text("drop", encoding="utf-8")
+                elif part in ("product", "system_ext"):
+                    # Seed oat/, 32-bit lib/, and blocklisted etc/ dirs to verify immediate pruning
+                    (dst / "priv-app" / "Demo" / "oat" / "arm64").mkdir(parents=True, exist_ok=True)
+                    (dst / "priv-app" / "Demo" / "oat" / "arm64" / "Demo.odex").write_bytes(b"ODEX")
+                    (dst / "priv-app" / "Demo" / "lib" / "armeabi-v7a").mkdir(parents=True, exist_ok=True)
+                    (dst / "priv-app" / "Demo" / "lib" / "armeabi-v7a" / "lib32.so").write_bytes(b"32")
+                    (dst / "priv-app" / "Demo" / "lib" / "arm64").mkdir(parents=True, exist_ok=True)
+                    (dst / "priv-app" / "Demo" / "lib" / "arm64" / "lib64.so").write_bytes(b"64")
+                    (dst / "lib").mkdir(parents=True, exist_ok=True)
+                    (dst / "lib" / "libroot32.so").write_bytes(b"32")
+                    for bdir in ("firmware", "felica", "CarrierSettings"):
+                        (dst / "etc" / bdir).mkdir(parents=True, exist_ok=True)
+                        (dst / "etc" / bdir / "blob.bin").write_bytes(b"BLOCK")
 
             out_dir = root / "extracted"
             work_dir = root / "work"
@@ -280,13 +293,22 @@ class TestAuraGAppsPipeline(unittest.TestCase):
                 work_dir=work_dir,
                 extractor=fake_extractor,
             )
-            self.assertEqual(seen_parts, ["product", "system_ext", "system"])
+            self.assertEqual(seen_parts, ["system", "system_ext", "product"])
             self.assertNotIn("vendor", report["partitions"])
             # Extract-and-burn: no lingering .img files
             self.assertEqual(list(work_dir.glob("*.img")), [])
             # System pruning kept etc/permissions and dropped app/drop.txt
             self.assertTrue((out_dir / "system" / "etc" / "permissions" / "keep.xml").exists())
             self.assertFalse((out_dir / "system" / "app" / "drop.txt").exists())
+            # product & system_ext immediate pruning dropped oat/, 32-bit lib/, and blocklist etc/ dirs while keeping arm64
+            for part in ("product", "system_ext"):
+                pdir = out_dir / part
+                self.assertFalse((pdir / "priv-app" / "Demo" / "oat").exists())
+                self.assertFalse((pdir / "priv-app" / "Demo" / "lib" / "armeabi-v7a").exists())
+                self.assertFalse((pdir / "lib").exists())
+                self.assertTrue((pdir / "priv-app" / "Demo" / "lib" / "arm64" / "lib64.so").exists())
+                for bdir in ("firmware", "felica", "CarrierSettings"):
+                    self.assertFalse((pdir / "etc" / bdir).exists())
             # Explicitly forbid vendor requests
             with self.assertRaises(ValueError):
                 fetch_pixel_range.fetch_and_extract_partitions(

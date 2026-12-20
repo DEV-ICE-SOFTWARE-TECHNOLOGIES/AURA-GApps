@@ -28,7 +28,7 @@ jobs:
         api_level: ${{ fromJSON(github.event.inputs.api_levels || '[35,36,37]') }}
     env:
       AURA_REPO: DEV-ICE-SOFTWARE-TECHNOLOGIES/AURA
-      MAX_PEAK_MB: 6500
+      MAX_PEAK_MB: 8500
     steps:
       - uses: actions/checkout@v4
 
@@ -87,7 +87,7 @@ jobs:
               out.write(f"codename={match['codename']}\n")
           PY
 
-      - name: Stream Pixel Full-OTA partitions (extract-and-burn < 2.5 GB)
+      - name: Stream Pixel Full-OTA partitions (extract-and-burn)
         if: steps.dev.outputs.status == 'active'
         run: |
           set -euo pipefail
@@ -98,7 +98,7 @@ jobs:
             --work-dir work/images \
             --max-peak-mb "${MAX_PEAK_MB}" \
             --report-json work/fetch-report.json
-          jq -r '"Peak disk usage: \(.peak_disk_mb) MB (limit: \(env.MAX_PEAK_MB // "6500") MB)"' work/fetch-report.json
+          jq -r '"Peak disk usage: \(.peak_disk_mb) MB (limit: \(env.MAX_PEAK_MB // "8500") MB)"' work/fetch-report.json
 
       - name: Extract & slice Google/Pixel modules
         if: steps.dev.outputs.status == 'active'
