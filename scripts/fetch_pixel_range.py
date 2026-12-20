@@ -505,7 +505,14 @@ def _ensure_owner_rw_tree(root: Path) -> None:
 
 
 def safe_rmtree(path: Path) -> None:
-    """Remove a directory tree (or symlink) safely despite restrictive EROFS modes."""
+    """Remove a directory tree (or symlink) safely despite restrictive EROFS modes.
+
+    Performs an iterative top-down chmod pass (0o700 dirs, 0o600 files, skipping
+    symlinks) before `shutil.rmtree`, and in the error handler only invokes
+    `func(failed_path)` for single-argument removers `(os.unlink, os.remove, os.rmdir)`.
+    This prevents Python 3.13's `os.open` callback from raising
+    `TypeError: open() missing required argument 'flags'`.
+    """
     p_str = os.fspath(path)
     if os.path.islink(p_str):
         os.unlink(p_str)
@@ -513,23 +520,82 @@ def safe_rmtree(path: Path) -> None:
     if not os.path.lexists(p_str):
         return
 
-    def _handle_exc(func: Callable[[str], object], failed_path: str, _exc: BaseException) -> None:
+    parent_root = os.path.dirname(p_str)
+    if parent_root and not os.path.islink(parent_root):
+        try:
+            pm = os.lstat(parent_root).st_mode
+            if (pm & 0o700) != 0o700:
+                os.chmod(parent_root, stat.S_IMODE(pm) | 0o700)
+        except OSError:
+            pass
+
+    # Iterative top-down permission normalization (strictly never follows symlinks)
+    stack: list[str] = [p_str]
+    while stack:
+        cur = stack.pop()
+        if os.path.islink(cur):
+            continue
+        try:
+            cur_st = os.lstat(cur)
+        except OSError:
+            continue
+        if stat.S_ISDIR(cur_st.st_mode):
+            if (cur_st.st_mode & 0o700) != 0o700:
+                _chmod_owner_safe(cur, stat.S_IMODE(cur_st.st_mode) | 0o700)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            else:
+                                em = entry.stat(follow_symlinks=False).st_mode
+                                if (em & 0o600) != 0o600:
+                                    _chmod_owner_safe(entry.path, stat.S_IMODE(em) | 0o600)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        else:
+            if (cur_st.st_mode & 0o600) != 0o600:
+                _chmod_owner_safe(cur, stat.S_IMODE(cur_st.st_mode) | 0o600)
+
+    retried_dirs: set[str] = set()
+
+    def _handle_exc(func: Callable[..., object], failed_path: str, exc: BaseException) -> None:
         parent = os.path.dirname(failed_path)
         if parent and not os.path.islink(parent):
-            _chmod_owner_safe(parent, 0o700)
+            try:
+                pm = os.lstat(parent).st_mode
+                _chmod_owner_safe(parent, stat.S_IMODE(pm) | 0o700)
+            except OSError:
+                pass
+        is_dir = False
         if not os.path.islink(failed_path):
             try:
                 st = os.lstat(failed_path)
-                target_mode = 0o700 if stat.S_ISDIR(st.st_mode) else 0o600
+                is_dir = stat.S_ISDIR(st.st_mode)
+                target_mode = 0o700 if is_dir else 0o600
                 os.chmod(failed_path, stat.S_IMODE(st.st_mode) | target_mode)
             except OSError:
                 pass
-        func(failed_path)
+        if func in (os.unlink, os.remove, os.rmdir):
+            func(failed_path)
+        elif func in (os.open, os.scandir, os.listdir) or is_dir:
+            norm = os.path.abspath(failed_path)
+            if norm in retried_dirs:
+                raise exc
+            retried_dirs.add(norm)
+            shutil.rmtree(Path(failed_path))
+        else:
+            raise exc
 
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=_handle_exc)
     else:
-        def _handle_err(func: Callable[[str], object], failed_path: str, exc_info: object) -> None:
+        def _handle_err(func: Callable[..., object], failed_path: str, exc_info: object) -> None:
             exc = exc_info[1] if isinstance(exc_info, tuple) else OSError()
             _handle_exc(func, failed_path, exc)
 
