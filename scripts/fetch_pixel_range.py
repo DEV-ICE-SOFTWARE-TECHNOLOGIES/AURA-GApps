@@ -15,15 +15,20 @@ from __future__ import annotations
 import argparse
 import bz2
 import hashlib
+import http.client
 import json
 import lzma
 import os
+import random
 import shutil
+import ssl
 import stat
 import struct
 import subprocess
 import sys
-import urllib.request
+import time
+import urllib.error
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
@@ -59,6 +64,23 @@ OP_REPLACE_BZ = 1
 OP_ZERO = 6
 OP_REPLACE_XZ = 8
 OP_ZSTD = 14
+
+USER_AGENT = "AURA-GApps-RangeFetcher/1.1"
+HTTP_TIMEOUT_SECS = 120
+MAX_HTTP_RETRIES = 6
+MAX_REDIRECTS = 8
+COALESCE_MAX_GAP_BYTES = 64 * 1024
+COALESCE_MAX_BATCH_BYTES = 24 * 1024 * 1024
+
+RETRYABLE_HTTP_ERRORS = (
+    ConnectionResetError,
+    BrokenPipeError,
+    TimeoutError,
+    ssl.SSLError,
+    http.client.HTTPException,
+    urllib.error.URLError,
+    OSError,
+)
 
 
 @dataclass
@@ -104,20 +126,44 @@ class PayloadManifest:
 
 
 class RangeSource:
-    """Abstract random-access byte-range reader over HTTP(S) or a local file."""
+    """Persistent HTTP/1.1 Keep-Alive byte-range reader with retries (or local file reader)."""
 
-    def __init__(self, target: str) -> None:
+    def __init__(
+        self,
+        target: str,
+        *,
+        max_retries: int = MAX_HTTP_RETRIES,
+        timeout: int = HTTP_TIMEOUT_SECS,
+        backoff_base: float = 1.0,
+    ) -> None:
         self.target = target
         self.is_remote = target.startswith(("http://", "https://"))
+        self.max_retries = max(1, max_retries)
+        self.timeout = timeout
+        self.backoff_base = backoff_base
         self.bytes_fetched = 0
+        self.range_requests = 0
         self._size: int | None = None
         self._fh = None
+        self._resolved_url: str | None = None
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_key: tuple[str, str, int | None] | None = None
         if not self.is_remote:
             p = Path(target)
             self._size = p.stat().st_size
             self._fh = p.open("rb")
 
+    def _close_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+            self._conn_key = None
+
     def close(self) -> None:
+        self._close_conn()
         if self._fh is not None:
             self._fh.close()
             self._fh = None
@@ -128,21 +174,130 @@ class RangeSource:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _get_conn(self, parsed: urllib.parse.SplitResult) -> http.client.HTTPConnection:
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid URL without hostname: {parsed.geturl()}")
+        port = parsed.port
+        key = (scheme, host, port)
+        if self._conn is not None and self._conn_key == key:
+            return self._conn
+        self._close_conn()
+        if scheme == "https":
+            self._conn = http.client.HTTPSConnection(host, port=port, timeout=self.timeout)
+        elif scheme == "http":
+            self._conn = http.client.HTTPConnection(host, port=port, timeout=self.timeout)
+        else:
+            raise ValueError(f"Unsupported URL scheme: {scheme}")
+        self._conn_key = key
+        return self._conn
+
+    @staticmethod
+    def _request_target(parsed: urllib.parse.SplitResult) -> str:
+        path = parsed.path or "/"
+        if parsed.query:
+            return f"{path}?{parsed.query}"
+        return path
+
+    def _backoff_sleep(self, attempt: int) -> None:
+        if self.backoff_base <= 0:
+            return
+        delay = min(32.0, self.backoff_base * (2 ** attempt)) + random.uniform(0.0, 0.5)
+        time.sleep(delay)
+
+    def _http_request_with_retry(
+        self,
+        method: str,
+        url: str,
+        extra_headers: dict[str, str] | None = None,
+        expected_len: int | None = None,
+        slice_start: int = 0,
+    ) -> tuple[int, dict[str, str], bytes, str]:
+        """Execute an HTTP/1.1 Keep-Alive request with redirect following & exponential backoff."""
+        cur_url = url
+        redirects = 0
+        last_err: Exception | None = None
+
+        for attempt in range(self.max_retries):
+            try:
+                while True:
+                    parsed = urllib.parse.urlsplit(cur_url)
+                    conn = self._get_conn(parsed)
+                    headers = {
+                        "User-Agent": USER_AGENT,
+                        "Connection": "keep-alive",
+                        "Accept-Encoding": "identity",
+                    }
+                    if extra_headers:
+                        headers.update(extra_headers)
+                    conn.request(method, self._request_target(parsed), headers=headers)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                    body = resp.read()
+
+                    if resp_headers.get("connection", "").lower() == "close":
+                        self._close_conn()
+
+                    if status in (301, 302, 303, 307, 308):
+                        loc = resp_headers.get("location")
+                        if not loc:
+                            raise RuntimeError(f"HTTP {status} redirect without Location header for {cur_url}")
+                        redirects += 1
+                        if redirects > MAX_REDIRECTS:
+                            raise RuntimeError(f"Too many redirects ({MAX_REDIRECTS}) for {url}")
+                        cur_url = urllib.parse.urljoin(cur_url, loc)
+                        continue
+
+                    if status == 429 or 500 <= status < 600:
+                        self._close_conn()
+                        last_err = RuntimeError(f"Retryable HTTP {status} from {cur_url}")
+                        if attempt + 1 >= self.max_retries:
+                            raise last_err
+                        self._backoff_sleep(attempt)
+                        break
+
+                    if expected_len is not None:
+                        if status not in (200, 206):
+                            raise RuntimeError(f"Unexpected HTTP {status} for {cur_url}")
+                        if status == 200 and len(body) > expected_len:
+                            body = body[slice_start : slice_start + expected_len]
+                        if len(body) != expected_len:
+                            raise http.client.IncompleteRead(body, expected_len - len(body))
+
+                    return status, resp_headers, body, cur_url
+            except RETRYABLE_HTTP_ERRORS as exc:
+                self._close_conn()
+                last_err = exc
+                if attempt + 1 >= self.max_retries:
+                    raise RuntimeError(
+                        f"HTTP {method} failed after {self.max_retries} attempts ({cur_url}): {exc}"
+                    ) from exc
+                self._backoff_sleep(attempt)
+
+        raise RuntimeError(f"HTTP {method} failed after {self.max_retries} attempts ({cur_url}): {last_err}")
+
+    def _ensure_resolved(self) -> str:
+        if self._resolved_url is not None:
+            return self._resolved_url
+        status, headers, _body, final_url = self._http_request_with_retry("HEAD", self.target)
+        if status not in (200, 206):
+            raise RuntimeError(f"Unexpected HTTP {status} for HEAD {self.target}")
+        self._resolved_url = final_url
+        cl = headers.get("content-length")
+        if cl:
+            self._size = int(cl)
+        return final_url
+
     @property
     def total_size(self) -> int:
         if self._size is not None:
             return self._size
-        req = urllib.request.Request(
-            self.target,
-            method="HEAD",
-            headers={"User-Agent": "AURA-GApps-RangeFetcher/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            cl = resp.headers.get("Content-Length")
-            if not cl:
-                raise RuntimeError(f"Remote server did not return Content-Length for {self.target}")
-            self._size = int(cl)
-            return self._size
+        self._ensure_resolved()
+        if self._size is None:
+            raise RuntimeError(f"Remote server did not return Content-Length for {self.target}")
+        return self._size
 
     def read_range(self, start: int, end_inclusive: int) -> bytes:
         if end_inclusive < start:
@@ -154,25 +309,25 @@ class RangeSource:
             data = self._fh.read(length)
             if len(data) != length:
                 raise RuntimeError(f"Short local read at {start}..{end_inclusive}: got {len(data)}")
+            self.range_requests += 1
             self.bytes_fetched += len(data)
             return data
-        req = urllib.request.Request(
-            self.target,
-            headers={
-                "Range": f"bytes={start}-{end_inclusive}",
-                "User-Agent": "AURA-GApps-RangeFetcher/1.0",
-            },
+
+        url = self._ensure_resolved()
+        _status, _headers, data, final_url = self._http_request_with_retry(
+            "GET",
+            url,
+            extra_headers={"Range": f"bytes={start}-{end_inclusive}"},
+            expected_len=length,
+            slice_start=start,
         )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            if resp.status not in (200, 206):
-                raise RuntimeError(f"Unexpected HTTP {resp.status} for range {start}-{end_inclusive}")
-            data = resp.read()
-            if resp.status == 200 and len(data) > length:
-                data = data[start : start + length]
-            if len(data) != length:
-                raise RuntimeError(f"Short HTTP range read: expected {length}, got {len(data)}")
-            self.bytes_fetched += len(data)
-            return data
+        self._resolved_url = final_url
+        self.range_requests += 1
+        self.bytes_fetched += len(data)
+        return data
+
+
+HttpRangeSource = RangeSource
 
 
 # ── Minimal Pure-Python Protobuf Wire Decoder (zero external deps) ────────────
@@ -420,11 +575,65 @@ def _decompress_op_payload(op_type: int, raw: bytes) -> bytes:
     raise RuntimeError(f"Unsupported CrAU InstallOperation type {op_type}")
 
 
+@dataclass
+class OperationBatch:
+    data_start: int | None = None
+    data_end: int | None = None  # exclusive offset relative to data_blob_offset
+    ops: list[InstallOperation] = field(default_factory=list)
+
+
+def coalesce_operations(
+    operations: Iterable[InstallOperation],
+    max_gap_bytes: int = COALESCE_MAX_GAP_BYTES,
+    max_batch_bytes: int = COALESCE_MAX_BATCH_BYTES,
+) -> list[OperationBatch]:
+    """Group consecutive CrAU operations into coalesced HTTP-Range batches (<= 24 MB).
+
+    OP_ZERO / zero-length ops stay inline with the current batch so they do not
+    fragment contiguous payload ranges while preserving exact operation order.
+    """
+    batches: list[OperationBatch] = []
+    cur = OperationBatch()
+
+    for op in operations:
+        if op.op_type == OP_ZERO or op.data_length == 0:
+            cur.ops.append(op)
+            continue
+
+        op_start = op.data_offset
+        op_end = op.data_offset + op.data_length
+
+        if cur.data_start is None or cur.data_end is None:
+            cur.data_start = op_start
+            cur.data_end = op_end
+            cur.ops.append(op)
+            continue
+
+        can_merge = (
+            op_start >= cur.data_end
+            and (op_start - cur.data_end) <= max_gap_bytes
+            and (op_end - cur.data_start) <= max_batch_bytes
+        )
+        if can_merge:
+            cur.data_end = op_end
+            cur.ops.append(op)
+        else:
+            batches.append(cur)
+            cur = OperationBatch(data_start=op_start, data_end=op_end, ops=[op])
+
+    if cur.ops:
+        batches.append(cur)
+    return batches
+
+
 def reconstruct_partition_image(
     src: RangeSource,
     manifest: PayloadManifest,
     partition_name: str,
     out_img: Path,
+    *,
+    max_gap_bytes: int = COALESCE_MAX_GAP_BYTES,
+    max_batch_bytes: int = COALESCE_MAX_BATCH_BYTES,
 ) -> tuple[int, str]:
     if partition_name not in ALLOWED_PARTITIONS:
         raise ValueError(f"Refusing to download non-allowlisted partition '{partition_name}'")
@@ -434,28 +643,46 @@ def reconstruct_partition_image(
 
     out_img.parent.mkdir(parents=True, exist_ok=True)
     block_size = manifest.block_size
+    batches = coalesce_operations(
+        plan.operations,
+        max_gap_bytes=max_gap_bytes,
+        max_batch_bytes=max_batch_bytes,
+    )
+    zero_chunk = b"\x00" * block_size
+
     with out_img.open("wb") as fh:
         fh.truncate(plan.size)
-        for op in plan.operations:
-            if op.op_type == OP_ZERO:
-                zero_chunk = b"\x00" * block_size
+        for batch in batches:
+            batch_mv: memoryview | None = None
+            if batch.data_start is not None and batch.data_end is not None and batch.data_end > batch.data_start:
+                abs_start = manifest.data_blob_offset + batch.data_start
+                abs_end = manifest.data_blob_offset + batch.data_end - 1
+                batch_buf = src.read_range(abs_start, abs_end)
+                batch_mv = memoryview(batch_buf)
+
+            for op in batch.ops:
+                if op.op_type == OP_ZERO or op.data_length == 0:
+                    for ext in op.dst_extents:
+                        fh.seek(ext.start_block * block_size)
+                        for _ in range(ext.num_blocks):
+                            fh.write(zero_chunk)
+                    continue
+                assert batch_mv is not None and batch.data_start is not None
+                rel_off = op.data_offset - batch.data_start
+                raw = bytes(batch_mv[rel_off : rel_off + op.data_length])
+                decoded = _decompress_op_payload(op.op_type, raw)
+                cursor = 0
                 for ext in op.dst_extents:
+                    length = ext.num_blocks * block_size
                     fh.seek(ext.start_block * block_size)
-                    for _ in range(ext.num_blocks):
-                        fh.write(zero_chunk)
-                continue
-            start = manifest.data_blob_offset + op.data_offset
-            raw = src.read_range(start, start + op.data_length - 1)
-            decoded = _decompress_op_payload(op.op_type, raw)
-            cursor = 0
-            for ext in op.dst_extents:
-                length = ext.num_blocks * block_size
-                fh.seek(ext.start_block * block_size)
-                chunk = decoded[cursor : cursor + length]
-                if len(chunk) < length:
-                    chunk = chunk + (b"\x00" * (length - len(chunk)))
-                fh.write(chunk)
-                cursor += length
+                    chunk = decoded[cursor : cursor + length]
+                    if len(chunk) < length:
+                        chunk = chunk + (b"\x00" * (length - len(chunk)))
+                    fh.write(chunk)
+                    cursor += length
+
+            if batch_mv is not None:
+                batch_mv.release()
 
     hasher = hashlib.sha256()
     with out_img.open("rb") as fh:

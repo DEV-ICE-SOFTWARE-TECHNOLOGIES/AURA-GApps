@@ -752,6 +752,152 @@ class TestAuraGAppsPipeline(unittest.TestCase):
             self.assertFalse(sparse_img.with_name(f"{sparse_img.name}.raw").exists())
             self.assertTrue((out_sparse / "etc" / "permissions" / "sp.xml").exists())
 
+    def test_range_coalescing_reduces_requests_and_matches_sha256(self) -> None:
+        block_size = 4096
+        # Build a 12-block product partition with 10 data ops + 2 interleaved OP_ZERO ops
+        blocks: list[bytes] = []
+        blob = bytearray()
+        ops: list[fetch_pixel_range.InstallOperation] = []
+
+        for idx in range(12):
+            if idx in (3, 8):
+                blocks.append(b"\x00" * block_size)
+                ops.append(
+                    fetch_pixel_range.InstallOperation(
+                        op_type=fetch_pixel_range.OP_ZERO,
+                        data_offset=0,
+                        data_length=0,
+                        dst_extents=[fetch_pixel_range.Extent(start_block=idx, num_blocks=1)],
+                    )
+                )
+            else:
+                raw_blk = f"BLOCK_{idx:02d}_".encode("ascii") * (block_size // 9)
+                raw_blk = raw_blk[:block_size].ljust(block_size, b"X")
+                blocks.append(raw_blk)
+                if idx == 6:
+                    # Insert a small 2 KB gap (<= 64 KB) that must still coalesce
+                    blob.extend(b"\xaa" * 2048)
+                elif idx == 10:
+                    # Insert a large 128 KB gap (> 64 KB) that must split into a 2nd batch
+                    blob.extend(b"\xbb" * (128 * 1024))
+                off = len(blob)
+                if idx % 2 == 0:
+                    payload = bz2.compress(raw_blk)
+                    op_type = fetch_pixel_range.OP_REPLACE_BZ
+                else:
+                    payload = raw_blk
+                    op_type = fetch_pixel_range.OP_REPLACE
+                blob.extend(payload)
+                ops.append(
+                    fetch_pixel_range.InstallOperation(
+                        op_type=op_type,
+                        data_offset=off,
+                        data_length=len(payload),
+                        dst_extents=[fetch_pixel_range.Extent(start_block=idx, num_blocks=1)],
+                    )
+                )
+
+        expected_img = b"".join(blocks)
+        expected_sha = hashlib.sha256(expected_img).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            blob_file = root / "payload.bin"
+            blob_file.write_bytes(bytes(blob))
+
+            manifest = fetch_pixel_range.PayloadManifest(
+                version=2,
+                block_size=block_size,
+                manifest_size=0,
+                metadata_signature_size=0,
+                data_blob_offset=0,
+                partitions={
+                    "product": fetch_pixel_range.PartitionPlan(
+                        name="product",
+                        size=len(expected_img),
+                        expected_sha256=expected_sha,
+                        operations=ops,
+                    )
+                },
+            )
+            out_img = root / "product.img"
+            with fetch_pixel_range.RangeSource(str(blob_file)) as src:
+                size, sha = fetch_pixel_range.reconstruct_partition_image(src, manifest, "product", out_img)
+                # 10 data ops across 1 >64 KB gap => only 2 coalesced range reads!
+                self.assertEqual(src.range_requests, 2)
+            self.assertEqual(size, len(expected_img))
+            self.assertEqual(sha, expected_sha)
+            self.assertEqual(out_img.read_bytes(), expected_img)
+
+    def test_http_range_source_retries_on_connection_reset_and_reuses_keepalive(self) -> None:
+        from unittest import mock
+
+        payload = b"0123456789ABCDEF" * 64  # 1024 bytes
+        attempts = {"get": 0, "conns": 0}
+
+        class FakeResponse:
+            def __init__(self, status: int, body: bytes, headers: list[tuple[str, str]]) -> None:
+                self.status = status
+                self._body = body
+                self._headers = headers
+
+            def getheaders(self) -> list[tuple[str, str]]:
+                return self._headers
+
+            def read(self) -> bytes:
+                return self._body
+
+        class FakeHTTPSConnection:
+            def __init__(self, host: str, port: int | None = None, timeout: int = 120) -> None:
+                attempts["conns"] += 1
+                self.host = host
+                self.port = port
+                self.timeout = timeout
+                self.closed = False
+                self._last_method = ""
+                self._last_headers: dict[str, str] = {}
+
+            def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+                self._last_method = method
+                self._last_headers = dict(headers or {})
+                if method == "GET":
+                    attempts["get"] += 1
+                    if attempts["get"] <= 2:
+                        raise ConnectionResetError(104, "Connection reset by peer")
+
+            def getresponse(self) -> FakeResponse:
+                if self._last_method == "HEAD":
+                    return FakeResponse(
+                        200,
+                        b"",
+                        [("Content-Length", str(len(payload))), ("Connection", "keep-alive")],
+                    )
+                rng = self._last_headers["Range"].removeprefix("bytes=")
+                s_str, e_str = rng.split("-")
+                s, e = int(s_str), int(e_str)
+                return FakeResponse(206, payload[s : e + 1], [("Connection", "keep-alive")])
+
+            def close(self) -> None:
+                self.closed = True
+
+        with mock.patch("http.client.HTTPSConnection", FakeHTTPSConnection), mock.patch("time.sleep") as mock_sleep:
+            with fetch_pixel_range.HttpRangeSource(
+                "https://dl.google.com/dl/android/aosp/test-ota.zip",
+                max_retries=6,
+                backoff_base=1.0,
+            ) as src:
+                self.assertEqual(src.total_size, len(payload))
+                chunk1 = src.read_range(16, 143)
+                chunk2 = src.read_range(144, 271)
+
+        self.assertEqual(chunk1, payload[16:144])
+        self.assertEqual(chunk2, payload[144:272])
+        # 2 failed GETs + 2 successful GETs = 4 GET attempts; 2 backoff sleeps
+        self.assertEqual(attempts["get"], 4)
+        self.assertEqual(mock_sleep.call_count, 2)
+        # Keep-alive reused the connection between chunk1 and chunk2 (1 initial + 2 reconnects after reset = 3)
+        self.assertEqual(attempts["conns"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
