@@ -29,6 +29,7 @@ path_patterns = [
   "*firmware*",
   "*WifiOverlay*",
   "*framework-res__auto_generated_rro_product.apk",
+  "*__auto_generated_rro_product.apk",
 ]
 
 package_patterns = [

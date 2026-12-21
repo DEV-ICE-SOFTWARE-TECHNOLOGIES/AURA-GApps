@@ -28,6 +28,8 @@ import zipfile
 from pathlib import Path
 
 from extract_modules import (
+    ApkMeta,
+    _matches_app_rule,
     inspect_apk,
     is_blocklisted_package,
     is_blocklisted_path,
@@ -37,6 +39,96 @@ from extract_modules import (
 from fetch_microg import verify_apk_cert_pin
 
 DT_NEEDED_RE = re.compile(r"\(NEEDED\).*\[([^\]]+)\]")
+XMLTREE_ELEMENT_RE = re.compile(r"^(\s*)E:\s*([^\s(]+)")
+XMLTREE_HAS_CODE_RE = re.compile(
+    r"^\s*A:\s*(?:[^\s=:]*:)?hasCode(?:\([^)]*\))?\s*=\s*(?:\(type\s+0x12\)\s*)?(0x[0-9a-fA-F]+|true|false)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_aapt2_xmltree_has_code(xmltree_text: str) -> tuple[bool | None, bool]:
+    """Parse `aapt2 dump xmltree` output for `<application android:hasCode=...>` and `<overlay>`.
+
+    Returns `(has_code, is_overlay)` where `has_code` is `False` if `<application>` sets
+    `android:hasCode="false"` (`(type 0x12)0x0`), `True` if explicitly true, or `None` if absent.
+    """
+    has_code: bool | None = None
+    is_overlay = False
+    in_application = False
+
+    for line in xmltree_text.splitlines():
+        em = XMLTREE_ELEMENT_RE.match(line)
+        if em:
+            tag = em.group(2).rsplit(":", 1)[-1]
+            if tag == "overlay":
+                is_overlay = True
+            in_application = tag == "application"
+            continue
+        if in_application:
+            hm = XMLTREE_HAS_CODE_RE.match(line)
+            if hm:
+                val = hm.group(1).lower()
+                if val == "false" or (val.startswith("0x") and int(val, 16) == 0):
+                    has_code = False
+                else:
+                    has_code = True
+    return has_code, is_overlay
+
+
+def inspect_apk_manifest_xmltree(apk_path: Path) -> tuple[bool | None, bool]:
+    """Query `aapt2 dump xmltree` on AndroidManifest.xml to detect hasCode=false / RRO overlays."""
+    aapt2 = shutil.which("aapt2")
+    if not aapt2:
+        return None, False
+
+    for cmd in (
+        [aapt2, "dump", "xmltree", str(apk_path), "--file", "AndroidManifest.xml"],
+        [aapt2, "dump", "xmltree", str(apk_path), "AndroidManifest.xml"],
+    ):
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout:
+            return parse_aapt2_xmltree_has_code(proc.stdout)
+    return None, False
+
+
+def _recipe_allows_no_dex(meta: ApkMeta, mod_recipe: dict | None) -> bool:
+    if not mod_recipe:
+        return False
+    if bool(mod_recipe.get("allow_no_dex", False)):
+        return True
+    for app_rule in mod_recipe.get("apps", []):
+        if _matches_app_rule(meta, app_rule) and (
+            bool(app_rule.get("allow_no_dex", False)) or bool(app_rule.get("is_rro", False))
+        ):
+            return True
+    return False
+
+
+def is_codeless_apk_allowed(
+    apk_path: Path,
+    meta: ApkMeta,
+    mod_recipe: dict | None = None,
+) -> tuple[bool, str | None]:
+    """Return `(True, reason)` iff an APK is legitimately code-less (RRO, hasCode=false, or Stub)."""
+    if meta.is_rro:
+        return True, "rro"
+    if meta.has_code is False:
+        return True, "meta_hasCode=false"
+
+    has_code_xml, is_overlay_xml = inspect_apk_manifest_xmltree(apk_path)
+    if is_overlay_xml:
+        return True, "manifest_overlay"
+    if has_code_xml is False:
+        return True, "manifest_hasCode=false"
+    if has_code_xml is True:
+        return False, None
+
+    # Fallback when aapt2 is unavailable or manifest omits android:hasCode (e.g. synthetic fixtures / stubs)
+    if _recipe_allows_no_dex(meta, mod_recipe):
+        return True, "recipe_allow_no_dex"
+    if apk_path.name.lower().endswith("-stub.apk"):
+        return True, "stub_filename"
+    return False, None
 
 
 def _read_elf64_dt_needed_python(so_path: Path) -> list[str]:
@@ -176,6 +268,7 @@ def validate_staging(
     stats = {
         "modules_checked": 0,
         "apks_checked": 0,
+        "codeless_apks_allowed": 0,
         "xmls_checked": 0,
         "so_checked": 0,
         "microg_verified": 0,
@@ -224,8 +317,11 @@ def validate_staging(
             # 3. APK DEX integrity, blocklist package & uses-library gate
             elif p.suffix.lower() == ".apk":
                 stats["apks_checked"] += 1
-                part = rel.split("/", 1)[0] if "/" in rel else "product"
-                meta = inspect_apk(p, part, rel)
+                if "/" in rel:
+                    part, part_rel = rel.split("/", 1)
+                else:
+                    part, part_rel = "product", rel
+                meta = inspect_apk(p, part, part_rel)
                 pkg_hit = is_blocklisted_package(meta.package_id, blocklist)
                 if pkg_hit:
                     errors.append(f"[{mod_id}] blocklist package hit '{pkg_hit}': {meta.package_id} ({rel})")
@@ -235,8 +331,12 @@ def validate_staging(
                 else:
                     with zipfile.ZipFile(p, "r") as zf:
                         names = set(zf.namelist())
-                    if not meta.is_rro and "classes.dex" not in names:
-                        errors.append(f"[{mod_id}] missing classes.dex in non-RRO APK: {rel}")
+                    if "classes.dex" not in names:
+                        codeless_ok, _reason = is_codeless_apk_allowed(p, meta, mod_by_id.get(mod_id))
+                        if codeless_ok:
+                            stats["codeless_apks_allowed"] += 1
+                        else:
+                            errors.append(f"[{mod_id}] missing classes.dex in non-RRO APK: {rel}")
 
                 for lib in meta.uses_libraries:
                     if lib not in available_libs:

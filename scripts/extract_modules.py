@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 LIB32_DIRS = {"arm", "armeabi", "armeabi-v7a", "x86"}
+SHARED_CONTAINER_DIRS = {"overlay", "app", "priv-app"}
 PACKAGE_RE = re.compile(r"package:\s+name='([^']+)'(?:\s+versionCode='([^']*)')?")
 USES_LIB_RE = re.compile(r"uses-library(?:-not-required)?:\s*'([^']+)'")
 
@@ -36,6 +37,7 @@ class ApkMeta:
     version_code: str | None = None
     uses_libraries: list[str] = field(default_factory=list)
     is_rro: bool = False
+    has_code: bool = True
 
 
 def load_blocklist(path: Path) -> dict[str, list[str]]:
@@ -123,6 +125,7 @@ def inspect_apk(apk_path: Path, partition: str, rel_path: str) -> ApkMeta:
                         version_code=str(meta["version_code"]) if meta.get("version_code") is not None else None,
                         uses_libraries=[str(x) for x in meta.get("uses_libraries", [])],
                         is_rro=bool(meta.get("is_rro", is_rro)),
+                        has_code=bool(meta.get("has_code", True)),
                     )
         except Exception:
             pass
@@ -130,9 +133,30 @@ def inspect_apk(apk_path: Path, partition: str, rel_path: str) -> ApkMeta:
     return ApkMeta(apk_path=apk_path, partition=partition, rel_path=rel_path, package_id=None, is_rro=is_rro)
 
 
-def _copy_app_dir_clean(src_dir: Path, dst_dir: Path, strip_stats: dict[str, int]) -> None:
-    """Copy an APK directory while stripping oat/ and 32-bit lib/ subdirectories."""
+def is_safe_overlay_glob(pattern: str) -> bool:
+    """Return True iff an overlay glob targets specific child entries under overlay/."""
+    norm = pattern.replace("\\", "/").strip("/")
+    if not norm or norm in ("*", "overlay", "overlay/*"):
+        return False
+    if not norm.startswith("overlay/"):
+        return False
+    child = norm.split("/", 1)[1]
+    if not child or child.startswith(("*", "?")):
+        return False
+    return True
+
+
+def _copy_app_dir_clean(
+    src_dir: Path,
+    dst_dir: Path,
+    strip_stats: dict[str, int],
+    *,
+    blocklist: dict[str, list[str]] | None = None,
+    rel_prefix: str = "",
+) -> None:
+    """Copy an APK directory while stripping oat/, 32-bit lib/, and blocklisted entries."""
     dst_dir.mkdir(parents=True, exist_ok=True)
+    prefix = rel_prefix.replace("\\", "/").strip("/")
     for item in src_dir.rglob("*"):
         if item.is_symlink():
             continue
@@ -147,6 +171,11 @@ def _copy_app_dir_clean(src_dir: Path, dst_dir: Path, strip_stats: dict[str, int
         if len(parts) >= 2 and parts[0] == "lib" and parts[1] in LIB32_DIRS:
             strip_stats["lib32_removed"] += 1
             continue
+        if blocklist is not None:
+            full_rel = f"{prefix}/{rel.as_posix()}" if prefix else rel.as_posix()
+            if is_blocklisted_path(full_rel, blocklist):
+                strip_stats["blocklisted_skipped"] = strip_stats.get("blocklisted_skipped", 0) + 1
+                continue
         target = dst_dir / rel
         if item.is_dir():
             target.mkdir(parents=True, exist_ok=True)
@@ -156,17 +185,36 @@ def _copy_app_dir_clean(src_dir: Path, dst_dir: Path, strip_stats: dict[str, int
 
 
 def _matches_app_rule(meta: ApkMeta, app_rule: dict) -> bool:
+    rel_posix = meta.rel_path.replace("\\", "/").lstrip("/")
+    rel_parts = Path(rel_posix).parts
+    is_overlay_target = (
+        meta.is_rro
+        or bool(app_rule.get("is_rro"))
+        or (len(rel_parts) >= 1 and rel_parts[0] == "overlay")
+    )
+
     pkg_patterns = [str(x) for x in app_rule.get("package_ids", [])]
     if meta.package_id:
         for pat in pkg_patterns:
             if fnmatch.fnmatch(meta.package_id, pat):
                 return True
-    rel_posix = meta.rel_path.replace("\\", "/")
+
     # Strip trailing /Foo.apk for folder-glob matching
     parent_rel = rel_posix.rsplit("/", 1)[0] if "/" in rel_posix else rel_posix
     for g in app_rule.get("folder_globs", []):
-        if fnmatch.fnmatch(parent_rel, g) or fnmatch.fnmatch(rel_posix, g):
-            return True
+        g_norm = str(g).replace("\\", "/").lstrip("/")
+        if is_overlay_target or g_norm == "overlay" or g_norm.startswith("overlay/"):
+            if not is_safe_overlay_glob(g_norm):
+                continue
+            if len(rel_parts) < 2 or rel_parts[0] != "overlay":
+                continue
+            if fnmatch.fnmatch(rel_posix, g_norm) or (
+                len(rel_parts) >= 3 and fnmatch.fnmatch(parent_rel, g_norm)
+            ):
+                return True
+        else:
+            if fnmatch.fnmatch(parent_rel, g_norm) or fnmatch.fnmatch(rel_posix, g_norm):
+                return True
     return False
 
 
@@ -285,21 +333,50 @@ def extract_all_modules(
         matched_metas: list[ApkMeta] = []
         matched_packages: set[str] = set()
         seen_dirs: set[Path] = set()
+        seen_files: set[Path] = set()
         strip_stats = {"oat_removed": 0, "lib32_removed": 0}
 
         for app_rule in mod.get("apps", []):
             for meta in apks:
                 if _matches_app_rule(meta, app_rule):
-                    app_dir = meta.apk_path.parent
-                    if app_dir in seen_dirs:
-                        continue
-                    seen_dirs.add(app_dir)
                     # Final safety check against blocklist before staging
                     bh = is_blocklisted_path(f"{meta.partition}/{meta.rel_path}", blocklist)
                     if bh:
                         raise RuntimeError(f"Refusing to stage blocklisted path {meta.rel_path} ({bh})")
-                    dst_dir = staging_dir / mod_id / meta.partition / Path(meta.rel_path).parent
-                    _copy_app_dir_clean(app_dir, dst_dir, strip_stats)
+                    pkg_bh = is_blocklisted_package(meta.package_id, blocklist)
+                    if pkg_bh:
+                        raise RuntimeError(
+                            f"Refusing to stage blocklisted package {meta.package_id} ({pkg_bh})"
+                        )
+
+                    rel_posix = meta.rel_path.replace("\\", "/").lstrip("/")
+                    rel_parts = Path(rel_posix).parts
+                    is_direct_container_apk = len(rel_parts) <= 2 and (
+                        len(rel_parts) == 1 or rel_parts[0] in SHARED_CONTAINER_DIRS
+                    )
+
+                    if is_direct_container_apk:
+                        # Single APK directly under overlay/, app/, or priv-app/: NEVER copy parent container dir!
+                        if meta.apk_path in seen_files:
+                            continue
+                        seen_files.add(meta.apk_path)
+                        dst_file = staging_dir / mod_id / meta.partition / Path(rel_posix)
+                        dst_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(meta.apk_path, dst_file)
+                    else:
+                        app_dir = meta.apk_path.parent
+                        if app_dir in seen_dirs:
+                            continue
+                        seen_dirs.add(app_dir)
+                        parent_rel = Path(rel_posix).parent
+                        dst_dir = staging_dir / mod_id / meta.partition / parent_rel
+                        _copy_app_dir_clean(
+                            app_dir,
+                            dst_dir,
+                            strip_stats,
+                            blocklist=blocklist,
+                            rel_prefix=f"{meta.partition}/{parent_rel.as_posix()}",
+                        )
                     matched_metas.append(meta)
                     if meta.package_id:
                         matched_packages.add(meta.package_id)
@@ -313,9 +390,17 @@ def extract_all_modules(
             for part in (mod_part, "product", "system_ext"):
                 src_extra = extracted_root / part / extra
                 if src_extra.exists():
+                    if is_blocklisted_path(f"{part}/{extra}", blocklist):
+                        continue
                     dst_extra = staging_dir / mod_id / part / extra
                     if src_extra.is_dir():
-                        _copy_app_dir_clean(src_extra, dst_extra, strip_stats)
+                        _copy_app_dir_clean(
+                            src_extra,
+                            dst_extra,
+                            strip_stats,
+                            blocklist=blocklist,
+                            rel_prefix=f"{part}/{extra}",
+                        )
                     else:
                         dst_extra.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(src_extra, dst_extra)

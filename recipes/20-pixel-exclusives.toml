@@ -70,12 +70,14 @@ name = "PixelWallpapers"
 package_ids = ["com.breel.wallpapers*", "com.google.android.apps.wallpaper.pixel*"]
 folder_globs = ["app/PixelWallpapers*", "priv-app/PixelWallpapers*"]
 required = false
+allow_no_dex = true
 
 [[modules.apps]]
 name = "PixelThemesStub"
 package_ids = ["com.google.android.apps.customization.pixel*"]
 folder_globs = ["app/PixelThemesStub*", "priv-app/PixelThemesStub*"]
 required = false
+allow_no_dex = true
 
 [[modules.apps]]
 name = "EmojiWallpaper"

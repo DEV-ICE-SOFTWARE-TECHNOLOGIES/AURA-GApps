@@ -137,6 +137,7 @@ name = "Chrome-Stub"
 package_ids = ["com.android.chrome"]
 folder_globs = ["app/Chrome*"]
 required = true
+allow_no_dex = true
 
 [[modules]]
 id = "google_files"

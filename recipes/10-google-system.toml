@@ -126,12 +126,14 @@ name = "WebViewGoogle-Stub"
 package_ids = ["com.google.android.webview"]
 folder_globs = ["app/WebViewGoogle*"]
 required = true
+allow_no_dex = true
 
 [[modules.apps]]
 name = "TrichromeLibrary-Stub"
 package_ids = ["com.google.android.trichromelibrary"]
 folder_globs = ["app/TrichromeLibrary*"]
 required = false
+allow_no_dex = true
 
 [[modules.apps]]
 name = "GoogleWebViewOverlay"

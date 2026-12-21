@@ -137,6 +137,7 @@ def _make_mock_apk(
     include_dex: bool = True,
     uses_libraries: list[str] | None = None,
     is_rro: bool = False,
+    has_code: bool = True,
     cert_sha256: str | None = None,
 ) -> None:
     apk_path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +146,7 @@ def _make_mock_apk(
         "version_code": 100,
         "uses_libraries": uses_libraries or [],
         "is_rro": is_rro,
+        "has_code": has_code,
     }
     with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("AndroidManifest.xml", b"MANIFEST")
@@ -233,6 +235,14 @@ class TestAuraGAppsPipeline(unittest.TestCase):
                 self.assertIn(dep, item_set, f"Unknown depends '{dep}' in {m['id']}")
             for conf in m.get("conflicts", []):
                 self.assertIn(conf, item_set, f"Unknown conflict '{conf}' in {m['id']}")
+            for app in m.get("apps", []):
+                for g in app.get("folder_globs", []):
+                    g_norm = str(g).replace("\\", "/").lstrip("/")
+                    if app.get("is_rro") or g_norm == "overlay" or g_norm.startswith("overlay/"):
+                        self.assertTrue(
+                            extract_modules.is_safe_overlay_glob(g_norm),
+                            f"Overly broad overlay glob '{g}' in {m['id']}/{app.get('name')}",
+                        )
             dep_graph[m["item_id"]] = list(m.get("depends", []))
 
         # Cycle detection
@@ -897,6 +907,165 @@ class TestAuraGAppsPipeline(unittest.TestCase):
         self.assertEqual(mock_sleep.call_count, 2)
         # Keep-alive reused the connection between chunk1 and chunk2 (1 initial + 2 reconnects after reset = 3)
         self.assertEqual(attempts["conns"], 3)
+
+    def test_validate_payload_allows_codeless_stub_and_rejects_code_apk_without_dex(self) -> None:
+        from unittest import mock
+
+        xmltree_has_code_false = """N: android=http://schemas.android.com/apk/res/android (line=2)
+  E: manifest (line=2)
+    A: android:versionCode(0x0101021b)=2025
+    E: application (line=10)
+      A: android:hasCode(0x0101000c)=(type 0x12)0x0
+      A: android:label(0x01010001)="Pixel Wallpapers"
+"""
+        xmltree_code_app = """N: android=http://schemas.android.com/apk/res/android (line=2)
+  E: manifest (line=2)
+    E: application (line=10)
+      A: android:label(0x01010001)="Gboard"
+"""
+        self.assertEqual(validate_payload.parse_aapt2_xmltree_has_code(xmltree_has_code_false), (False, False))
+        self.assertEqual(validate_payload.parse_aapt2_xmltree_has_code(xmltree_code_app), (None, False))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Stub & resource APKs (hasCode=false via aapt2 xmltree, synthetic has_code=False, recipe allow_no_dex, -Stub.apk)
+            staging_ok = root / "staging_ok"
+            _make_mock_apk(
+                staging_ok / "google_chrome" / "product" / "app" / "Chrome-Stub" / "Chrome-Stub.apk",
+                "com.android.chrome",
+                include_dex=False,
+                has_code=False,
+            )
+            _make_mock_apk(
+                staging_ok / "google_webview" / "product" / "app" / "WebViewGoogle-Stub" / "WebViewGoogle-Stub.apk",
+                "com.google.android.webview",
+                include_dex=False,
+            )
+            _make_mock_apk(
+                staging_ok / "google_webview" / "product" / "app" / "TrichromeLibrary-Stub" / "TrichromeLibrary-Stub.apk",
+                "com.google.android.trichromelibrary",
+                include_dex=False,
+            )
+            _make_mock_apk(
+                staging_ok / "pixel_wallpapers" / "product" / "app" / "PixelThemesStub2025" / "PixelThemesStub2025.apk",
+                "com.google.android.apps.customization.pixel",
+                include_dex=False,
+            )
+            # Resource APK whose manifest sets hasCode="false" detected via aapt2 dump xmltree
+            _make_mock_apk(
+                staging_ok / "pixel_wallpapers" / "product" / "app" / "PixelWallpapers2025" / "PixelWallpapers2025.apk",
+                "com.breel.wallpapers2025",
+                include_dex=False,
+            )
+
+            def fake_aapt2_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if "xmltree" in cmd:
+                    apk_arg = cmd[3]
+                    if "PixelWallpapers2025.apk" in apk_arg or "Chrome-Stub.apk" in apk_arg:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=xmltree_has_code_false, stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=xmltree_code_app, stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="synthetic apk")
+
+            with mock.patch("validate_payload.shutil.which", return_value="/usr/bin/aapt2"), mock.patch(
+                "validate_payload.subprocess.run", side_effect=fake_aapt2_run
+            ):
+                res_ok = validate_payload.validate_staging(
+                    staging_ok,
+                    REPO_ROOT / "recipes",
+                    REPO_ROOT / "sources" / "microg.toml",
+                    allow_test_microg_marker=True,
+                )
+            self.assertTrue(res_ok["ok"], f"Expected codeless stub/resource APKs to pass, got: {res_ok['errors']}")
+            self.assertEqual(res_ok["stats"]["codeless_apks_allowed"], 5)
+
+            # 2. Normal code APK without classes.dex MUST still fail hard
+            staging_bad = root / "staging_bad"
+            _make_mock_apk(
+                staging_bad / "gboard" / "product" / "app" / "LatinIMEGooglePrebuilt" / "LatinIMEGooglePrebuilt.apk",
+                "com.google.android.inputmethod.latin",
+                include_dex=False,
+            )
+            with mock.patch("validate_payload.shutil.which", return_value="/usr/bin/aapt2"), mock.patch(
+                "validate_payload.subprocess.run", side_effect=fake_aapt2_run
+            ):
+                res_bad = validate_payload.validate_staging(
+                    staging_bad,
+                    REPO_ROOT / "recipes",
+                    REPO_ROOT / "sources" / "microg.toml",
+                    allow_test_microg_marker=True,
+                )
+            self.assertFalse(res_bad["ok"])
+            self.assertTrue(
+                any("classes.dex" in e and "LatinIMEGooglePrebuilt.apk" in e for e in res_bad["errors"]),
+                f"Expected classes.dex failure for normal code APK, got: {res_bad['errors']}",
+            )
+
+    def test_extract_modules_google_webview_overlay_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext = root / "extracted"
+
+            # WebView stub + flat product/overlay/ layout matching real Pixel images
+            _make_mock_apk(
+                ext / "product" / "app" / "WebViewGoogle-Stub" / "WebViewGoogle-Stub.apk",
+                "com.google.android.webview",
+                include_dex=False,
+                has_code=False,
+            )
+            overlay_dir = ext / "product" / "overlay"
+            _make_mock_apk(
+                overlay_dir / "GoogleWebViewOverlay.apk",
+                "com.google.android.overlay.googlewebview",
+                include_dex=False,
+                is_rro=True,
+            )
+            _make_mock_apk(
+                overlay_dir / "Flipendo__mustang__auto_generated_rro_product.apk",
+                "com.google.android.flipendo.auto_generated_rro_product",
+                include_dex=False,
+                is_rro=True,
+            )
+            _make_mock_apk(
+                overlay_dir / "WifiOverlayMuzel" / "PixelWifiOverlay2025.apk",
+                "com.google.android.wifi.resources.pixel",
+                include_dex=False,
+                is_rro=True,
+            )
+            _make_mock_apk(
+                overlay_dir / "SettingsGoogle__mustang__auto_generated_rro_product.apk",
+                "com.google.android.settings.auto_generated_rro_product",
+                include_dex=False,
+                is_rro=True,
+            )
+            _make_mock_apk(
+                overlay_dir / "UnrelatedOverlay.apk",
+                "com.example.unrelated.overlay",
+                include_dex=False,
+                is_rro=True,
+            )
+
+            staging = root / "staging"
+            rep = extract_modules.extract_all_modules(ext, REPO_ROOT / "recipes", staging)
+            self.assertIn("google_webview", rep["modules"])
+
+            staged_overlay_dir = staging / "google_webview" / "product" / "overlay"
+            self.assertTrue(staged_overlay_dir.exists())
+            staged_overlays = sorted(
+                p.relative_to(staged_overlay_dir).as_posix()
+                for p in staged_overlay_dir.rglob("*")
+                if p.is_file()
+            )
+            self.assertEqual(staged_overlays, ["GoogleWebViewOverlay.apk"])
+
+            # Validation gate must also pass cleanly with zero blocklist hits
+            val = validate_payload.validate_staging(
+                staging,
+                REPO_ROOT / "recipes",
+                REPO_ROOT / "sources" / "microg.toml",
+                allow_test_microg_marker=True,
+            )
+            self.assertTrue(val["ok"], f"Expected clean validation for google_webview, got: {val['errors']}")
 
 
 if __name__ == "__main__":
